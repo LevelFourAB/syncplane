@@ -1,6 +1,6 @@
 # Querying data
 
-This guide shows you how to query data with Syncplane in TypeScript. Use this guide to execute local queries, subscribe to live query updates, query the server directly, paginate results, filter list fields, and run grouped aggregations.
+This guide shows you how to query data with Syncplane in TypeScript. Use this guide to execute local queries, subscribe to live query updates, query the server directly, let the client pick local or server, paginate results, filter list fields, and run grouped aggregations.
 
 ## Prerequisites
 
@@ -48,7 +48,7 @@ To run a local query and handle partial sync coverage:
    ```
 
 2. Inspect the `rows.coverage` property before treating an empty result as missing data:
-   - If `coverage.complete` is `false`, the client holds only a subset of rows. Fetch missing rows from the server with `queryServer()`.
+   - If `coverage.complete` is `false`, the client holds only a subset of rows. Fetch missing rows from the server with `queryServer()`, or let the client decide with `source: 'auto'` (see [Choose local or server automatically](#choose-local-or-server-automatically)).
    - If `coverage.hydrating` is `true`, rows are downloading in the client's initial snapshot. Display a loading indicator instead of sending a server request. The flag clears when the snapshot finishes loading.
 
 For more information, see [Sync only part of a workspace](partial-sync.md) and [Partial sync and coverage](../explanation/partial-sync-and-coverage.md).
@@ -59,15 +59,139 @@ Use `queryServer` to send a query to the server `Query` RPC. Use this method to 
 
 To execute a server query:
 
-1. Call `client.db.<entity>.queryServer()` with your query options.
-2. Process the returned results.
+1. Call `client.db.<entity>.queryServer()` with your query and, optionally, read options:
+
+   ```ts
+   const hits = await client.db.note.queryServer(
+   	{ where: (n) => n.match(search), orderBy: (n) => [ n.updatedAt.desc() ] },
+   	{ includePending: true, timeoutMs: 5_000 },
+   );
+   ```
+
+2. Process the returned results. `hits.source` is `'server'`.
 
 Server queries have the following characteristics:
 
-- Results reflect server state. They exclude unpushed local edits, are not stored locally, and do not trigger watchers.
+- Results reflect server state. They are not stored locally and do not trigger watchers.
+- Results exclude local writes that the server has not confirmed, unless you set `includePending` (see [Show your own unpushed writes](#show-your-own-unpushed-writes)).
+- One call returns one page. A query without `limit` gets the server's maximum page size (`MaxQueryRows`, 1024 by default). Read `hasMore` to know if rows remain, or set `all` (see [Read every page](#read-every-page)).
 - Network connectivity is required.
 - Read filters always apply on the server.
 - Queries without a supporting index perform a full entity scan on the server, bounded in memory to the page size. Prefer selective predicates over deep pagination.
+
+### Set a time limit or cancel
+
+To stop a server read that takes too long, or that the user no longer needs:
+
+1. Pass `timeoutMs` to limit the time of the whole read, in milliseconds. When the time passes, the client cancels the request and the read rejects with a `ServerQueryError` whose `reached` is `false`.
+2. Pass an `AbortSignal` as `signal` to cancel the read yourself. When the signal aborts, the client cancels the request and the read rejects with `signal.reason`, as `fetch` does:
+
+   ```ts
+   const controller = new AbortController();
+   onUnmount(() => controller.abort());
+   const rows = await client.db.issue.queryServer(q, {
+   	signal: controller.signal,
+   	timeoutMs: 3_000,
+   });
+   ```
+
+Do not wrap a server read in `Promise.race` with a timer. The race does not stop the request.
+
+### Tell "not reached" from "refused"
+
+A server read that fails rejects with a `ServerQueryError`. Read `reached` to decide what to do:
+
+```ts
+try {
+	return await client.db.issue.queryServer(q, { timeoutMs: 3_000 });
+} catch (err) {
+	if (err instanceof ServerQueryError && !err.reached) {
+		// Offline, refused connection, or timed out: show the local rows.
+		return await client.db.issue.query(q);
+	}
+	throw err; // The server answered with an error, such as permission_denied.
+}
+```
+
+- `reached: false`: no answer came from the server. `code` is `unavailable`. `transportCode` is `Unavailable`, `DeadlineExceeded`, `Canceled` or `Unknown`, or absent for a network failure without a Connect code.
+- `reached: true`: the server answered with an error. `code` is the server's code, for example `workspace_access_revoked`, or `permission_denied`, `invalid_argument` or `internal`. `transportCode` is the Connect code name.
+
+`query` with `source: 'auto'` does this fallback for you.
+
+### Read every page
+
+To read all matching rows in one call, set `all`:
+
+```ts
+const every = await client.db.issue.queryServer(
+	{
+		where: (i) => i.project.id.eq(projectId),
+		orderBy: (i) => [ i.createdAtMs.desc() ],
+		limit: 200,
+	},
+	{ all: true, timeoutMs: 10_000 },
+);
+// every.hasMore === false and every.coverage.complete === true
+```
+
+- The client sends one request per page and starts each page after the last row of the page before.
+- `limit` is the size of each page. Without `limit`, each page has the server's maximum size.
+- `after` sets where the read starts. `offset` and `before` are refused, because each one names a single page.
+- `timeoutMs` and `signal` apply to the whole read, not to each page.
+- Without `orderBy`, the pages are in key order.
+
+The rows of all pages are in memory at the same time. For a large result, page with cursors and process each page.
+
+### Show your own unpushed writes
+
+A server read does not see the writes this client has queued but the server has not confirmed. Without help, search results and reference lists show the old values until the push completes. To put those writes on top of the server's rows, set `includePending`:
+
+```ts
+const rows = await client.db.block.queryServer(
+	{ where: (b) => b.text.contains('todo') },
+	{ includePending: true },
+);
+```
+
+The client then changes the result as follows:
+
+- A row that a local write changed takes the value that a local read shows, with the same `version` and `hidden`. It stays only if it still matches the query.
+- A row deleted locally is removed.
+- A row created locally, or changed so that it now matches, is added.
+- The rows are sorted again in the query's order.
+
+Limits:
+
+- With `all`, the result is exact. On a page cut by `limit`, a local row is added only if it sorts between the first and the last row of the page, so a page can hold more or fewer rows than `limit`. `startCursor` and `endCursor` stay the server's, so the next page starts where the server's page stopped.
+- A row this client holds shows its local value. Server changes to that row that the client has not pulled yet do not show.
+- A PATCH of a row that this client does not hold is applied to the row that the server returns. If the PATCH makes such a row match a query that it did not match before, the client cannot add it, because the server did not return it.
+- A `matches()` condition across a reference cannot be tested on the client. A returned row stays unless the rest of the predicate rules it out. A local row is added only if the rest of the predicate admits it.
+- `total` counts the rows returned. Facet counts are the server's.
+
+## Choose local or server automatically
+
+`query` takes a `source` option. The default is `'local'`, which reads the local store.
+
+- `'server'`: reads the server, with `includePending` set, so that your own writes show.
+- `'auto'`: reads locally when the local store holds every row that the query can match (the same check that `coverageOf` makes). Otherwise it reads the server as `'server'` does. When the client is offline, or the server is not reached, it returns the local result. A server error still rejects.
+
+To use it:
+
+1. Pass `source: 'auto'` and a time limit for the server read:
+
+   ```ts
+   const blocks = await client.db.block.query(
+   	{ where: (b) => b.page.id.eq(pageId) },
+   	{ source: 'auto', timeoutMs: 2_000 },
+   );
+   ```
+
+2. Read `blocks.source` to know which store answered (`'local'` or `'server'`).
+3. Read `blocks.coverage.complete` to know if the result can be missing rows. A local result after a failed server read has `complete: false`.
+
+"Offline" means that sync was started, `status().online` is `false` and `status().lastError` is set. Then `'auto'` does not send a request. Before `start()`, `'auto'` tries the server.
+
+A server read from `query` returns one page, like `queryServer` without `all`. `include` resolves references from the local store, also for rows from the server.
 
 ## Paging
 

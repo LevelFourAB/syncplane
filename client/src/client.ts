@@ -98,7 +98,7 @@ import {
 	ConditionSchema,
 	type QueryFacet,
 } from './gen/syncplane/v1/query_pb.js';
-import { MutationStatus, SyncService } from './gen/syncplane/v1/service_pb.js';
+import { MutationStatus, type QueryResponse, SyncService } from './gen/syncplane/v1/service_pb.js';
 import {
 	accessGeneration,
 	accessGenerationFor,
@@ -165,6 +165,7 @@ import {
 	maskFromDiff,
 	maskFromInit,
 	maskNeedsExpansion,
+	mergeMask,
 	type MergerSpec,
 	type PatchInit,
 	protectedFieldOf,
@@ -254,6 +255,7 @@ import {
 	type TotalOf,
 	type WorkspaceQuery,
 } from './query/index.js';
+import { mergePending, type PendingRows } from './query/pending.js';
 import { projectionFor } from './query/projection.js';
 import { condToProto, orderKeyToProto, scalarFromProto } from './query/proto.js';
 import {
@@ -273,6 +275,7 @@ import {
 	readMergedRows,
 	readMergedRowsWithVersion,
 	type ReadScope,
+	readUnconfirmedRows,
 	type Row,
 	rowOf,
 	scanDecoded,
@@ -290,6 +293,14 @@ import {
 } from './refs.js';
 import { reportError, reportMisuse, safeInvoke, safeRun } from './report.js';
 import { createRoom, type Room, type RoomOptions } from './room.js';
+import {
+	abortReason,
+	deadlineFailure,
+	ServerQueryError,
+	serverQueryFailure,
+	type ServerQueryOptions,
+	type ServerReadOptions,
+} from './serverquery.js';
 import {
 	DEFAULT_STORAGE_PREFIX,
 	type StorageNames,
@@ -1544,14 +1555,17 @@ export interface WorkspaceClient<E extends readonly DescMessage[] = readonly Des
 		schema: D,
 		where?: (w: QueryRef<MessageShape<D>>) => Cond,
 	): Coverage;
+	/** {@link SyncClient.query}, in this workspace. */
 	query<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
-		opts?: { include?: Include },
+		opts?: QueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>>;
+	/** {@link SyncClient.queryServer}, in this workspace. */
 	queryServer<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
+		opts?: ServerQueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>>;
 	watch<D extends DescMessage>(
 		schema: D,
@@ -2020,16 +2034,17 @@ class WorkspaceScope<E extends readonly DescMessage[]> implements WorkspaceClien
 	query<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
-		opts?: { include?: Include },
+		opts?: QueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>> {
-		return this.client.queryIn(this.workspaceId, schema, q, opts);
+		return this.client.queryFrom(this.workspaceId, schema, q, opts);
 	}
 
 	queryServer<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
+		opts?: ServerQueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>> {
-		return this.client.queryServerIn(this.workspaceId, schema, q);
+		return this.client.queryServerIn(this.workspaceId, schema, q, opts);
 	}
 
 	groupCount<D extends DescMessage>(
@@ -2370,6 +2385,28 @@ export interface WorkspacesOption {
 	 * workspace, as they do a read naming none.
 	 */
 	workspaces?: readonly string[];
+}
+
+/**
+ * Where `query` reads its rows from.
+ *
+ * - `'local'`: the local merged view.
+ * - `'server'`: the server, with this client's unconfirmed writes on top
+ *   (`queryServer` with `includePending`).
+ * - `'auto'`: the local merged view when it holds every row the query can
+ *   match (see SyncClient.coverageOf), else the server as `'server'` does.
+ *   When the client is offline, or the server is not reached, it reads the
+ *   local merged view, and the result's `coverage` tells that it is not
+ *   complete.
+ */
+export type QuerySource = 'local' | 'server' | 'auto';
+
+/** Options for `query`. `signal` and `timeoutMs` apply to a read of the server only. */
+export interface QueryOptions extends ServerReadOptions {
+	/** Hydrate result rows against this include tree, from the local store. */
+	include?: Include;
+	/** @defaultValue `'local'` */
+	source?: QuerySource;
 }
 
 /** Options for `queryAll`. */
@@ -6260,19 +6297,112 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	}
 
 	/**
-	 * Runs a typed query against the local merged view of the default workspace.
-	 * With `opts.include`, each result row is hydrated: its references resolve to
-	 * live rows from the merged store, attached under `row.refs` (orphan-tolerant
-	 * — a missing target resolves to undefined/empty). Hydration runs after the
-	 * scan, under its own shared reads, so it never nests inside the query's read
-	 * tx.
+	 * Runs a typed query in the default workspace, against the local merged
+	 * view unless `opts.source` names another source (see QuerySource). The
+	 * result's `source` tells which one answered.
+	 *
+	 * With `opts.include`, each result row is hydrated: its references resolve
+	 * to live rows from the merged store, attached under `row.refs`
+	 * (orphan-tolerant — a missing target resolves to undefined/empty). This
+	 * is also true for rows that came from the server.
+	 *
+	 * A read of the server rejects as queryServer does: with a
+	 * ServerQueryError, or with `opts.signal`'s reason. With `source: 'auto'`,
+	 * a ServerQueryError whose `reached` is false does not reject; the local
+	 * result is returned in its place. A server read answers one page: a query
+	 * without `limit` gets the server's maximum page size, and `hasMore` and
+	 * `coverage` say when rows were left out.
+	 *
+	 * @example
+	 * ```ts
+	 * // Local when this device holds every match, else the server for at most
+	 * // two seconds, else what this device holds.
+	 * const blocks = await client.query(
+	 * 	BlockSchema,
+	 * 	{ where: (b) => b.page.id.eq(pageId) },
+	 * 	{ source: 'auto', timeoutMs: 2_000 },
+	 * );
+	 * if (!blocks.coverage.complete) showPartialBanner();
+	 * ```
 	 */
 	query<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
-		opts?: { include?: Include },
+		opts?: QueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>> {
-		return this.queryIn(this.defaultScope().workspaceId, schema, q, opts);
+		return this.queryFrom(this.defaultScope().workspaceId, schema, q, opts);
+	}
+
+	/**
+	 * Backs query() and WorkspaceClient.query: reads one workspace from the
+	 * source `opts.source` picks.
+	 * @internal
+	 */
+	async queryFrom<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
+		workspaceId: string,
+		schema: D,
+		q: Q,
+		opts?: QueryOptions,
+	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>> {
+		const source = opts?.source ?? 'local';
+		switch (source) {
+			case 'local':
+				return this.queryIn(workspaceId, schema, q, opts);
+			case 'server':
+				return this.queryServerHydrated(workspaceId, schema, q, opts);
+			case 'auto': {
+				this.assertOpen();
+				// The same answer a local read of this query would carry as its
+				// coverage, without reading rows. A server-only entity has no local
+				// rows to cover anything.
+				const covered = !this.entityRegistry.bySchema(schema).serverOnly
+					&& this.coverageIn(workspaceId, schema, q.where).complete;
+				if (covered || this.isOffline()) return this.queryIn(workspaceId, schema, q, opts);
+				try {
+					return await this.queryServerHydrated(workspaceId, schema, q, opts);
+				} catch (err) {
+					if (err instanceof ServerQueryError && !err.reached) {
+						return this.queryIn(workspaceId, schema, q, opts);
+					}
+					throw err;
+				}
+			}
+			default:
+				throw new Error(
+					`query: unknown source ${JSON.stringify(source)}; use 'local', 'server' or 'auto'`,
+				);
+		}
+	}
+
+	/** The server leg of query(): pending writes on top, then hydration. */
+	private async queryServerHydrated<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
+		workspaceId: string,
+		schema: D,
+		q: Q,
+		opts: QueryOptions | undefined,
+	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>> {
+		const rows = await this.queryServerIn(workspaceId, schema, q, {
+			...(opts?.signal === undefined ? {} : { signal: opts.signal }),
+			...(opts?.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+			includePending: true,
+		});
+		if (!opts?.include) return rows;
+		const def = this.entityRegistry.bySchema(schema);
+		const hydrated = (await hydrate(
+			this.refClient(),
+			this.entityRegistry,
+			def.name,
+			rows as Row<Message>[],
+			opts.include,
+		)) as unknown as Row<MessageShape<D>>[];
+		return withCoverage(hydrated, rows.coverage, {
+			total: rows.total ?? 'uncounted',
+			...(rows.facets === undefined ? {} : { facets: rows.facets as FacetTable }),
+			...(rows.startCursor === undefined ? {} : { startCursor: rows.startCursor }),
+			...(rows.endCursor === undefined ? {} : { endCursor: rows.endCursor }),
+			hasMore: rows.hasMore,
+			source: rows.source,
+		}) as RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>;
 	}
 
 	/**
@@ -6874,20 +7004,52 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	}
 
 	/**
-	 * Runs a typed query AGAINST THE SERVER — the push-down path for data
-	 * outside the synced subset. Results are server-state snapshots: they are
-	 * not merged with the optimistic overlay, not stored locally, and never
-	 * feed watchers. Works before start() (the transport resolves lazily);
-	 * requires connectivity. Ordering matches the local evaluator exactly.
+	 * Runs a typed query AGAINST THE SERVER in the default workspace — the
+	 * push-down path for data outside the synced subset. Results are not
+	 * stored locally and never feed watchers. Works before start() (the
+	 * transport resolves lazily); requires connectivity. Ordering matches the
+	 * local evaluator exactly. The result's `source` is `'server'`.
+	 *
+	 * The rows are the server's confirmed state, without the writes this
+	 * client has not pushed or the server has not confirmed, unless
+	 * `opts.includePending` is set. With it, a row such a write touches shows
+	 * as a local read shows it (`version` and `hidden` included), and is kept
+	 * only when it still matches the query and sorts inside the page. A page
+	 * cut by `limit` can then hold more or fewer rows than `limit`, and its
+	 * cursors stay the server's. With `opts.all` the result is exact. A write
+	 * to a row this client does not hold has no local view: a PATCH queued for
+	 * it is applied to the row the server returned, and a row it moves into
+	 * the result is not added. Facet counts are the server's.
+	 *
+	 * Without `opts.all` one request answers one page: a query without
+	 * `limit` gets the server's maximum page size, and `hasMore` tells when
+	 * matches remain.
 	 *
 	 * Single-workspace by construction: a query is one predicate against one
 	 * partition, so there is no cross-workspace form of it on the wire.
+	 *
+	 * Rejects with a {@link ServerQueryError} when the server is not reached
+	 * (`reached: false`, also on `opts.timeoutMs`) or answers with an error
+	 * (`reached: true`). Rejects with `opts.signal`'s reason when it aborts.
+	 * Rejects with an `Error` for an `all` read carrying `offset` or `before`,
+	 * and for a query the client cannot compile.
+	 *
+	 * @example
+	 * ```ts
+	 * // Every match, with this client's unpushed edits on top, within 5 s.
+	 * const hits = await client.queryServer(
+	 * 	NoteSchema,
+	 * 	{ where: (n) => n.match(search), orderBy: (n) => [ n.updatedAt.desc() ] },
+	 * 	{ all: true, includePending: true, timeoutMs: 5_000 },
+	 * );
+	 * ```
 	 */
 	queryServer<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
+		opts?: ServerQueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>> {
-		return this.queryServerIn(this.defaultScope().workspaceId, schema, q);
+		return this.queryServerIn(this.defaultScope().workspaceId, schema, q, opts);
 	}
 
 	/** @internal */
@@ -6895,62 +7057,187 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 		workspaceId: string,
 		schema: D,
 		q: Q,
+		opts: ServerQueryOptions = {},
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>> {
 		this.assertOpen();
 		const def = this.entityRegistry.bySchema(schema);
 		const compiled = prepareQuery(schema, compileQuery(q));
-		const wire = toWirePaths(schema, compiled);
-		const rpc = createClient(SyncService, await this.resolveTransport());
-		const resp = await rpc.query({
-			workspaceId,
-			entity: def.name,
-			predicate: wire.where ? condToProto(wire.where) : undefined,
-			orderBy: (wire.orderBy ?? []).map(orderKeyToProto),
-			limit: compiled.limit ?? 0,
-			offset: compiled.offset ?? 0,
-			// The wire field is bytes and the token a base64url string, so the
-			// two forms meet here and nowhere else.
-			after: compiled.after ? cursorToBytes(compiled.after) : new Uint8Array(0),
-			before: compiled.before ? cursorToBytes(compiled.before) : new Uint8Array(0),
-			facets: (wire.facets ?? []).map((f) => ({ path: f.by })),
-		});
-		// The query rode its own RPC, outside the sync cycle, so this is the only
-		// place its revision reaches the skew handshake.
-		this.coordinator?.observeServerRevision(resp.schemaRevision);
-		const rows: Row<MessageShape<D>>[] = [];
-		for (const rc of resp.rows) {
-			if (rc.body.case === 'value') {
-				const value = fromBinary(schema, rc.body.value);
-				sortOrderedFields(schema, value);
-				rows.push(rowOf(schema, rc.key, value, workspaceId, rc.version, rc.hidden));
-			}
+		if (opts.all && (compiled.offset !== undefined || compiled.before !== undefined)) {
+			throw new Error(
+				'queryServer: `all` reads every page forward from `after`, so the query cannot carry '
+					+ '`offset` or `before`, which each name a single page',
+			);
 		}
+		// Decoded before the request so that a cursor of another ordering is
+		// refused here, as a local read refuses it.
+		const window = opts.includePending ? pageWindowOf(schema, def.name, compiled) : undefined;
+		const { signal } = opts;
+		if (signal?.aborted) throw abortReason(signal);
+		const where = { workspaceId, entity: def.name };
+		const deadline = opts.timeoutMs !== undefined && opts.timeoutMs > 0
+			? Date.now() + opts.timeoutMs
+			: undefined;
+		const wire = toWirePaths(schema, compiled);
+		let rows: Row<MessageShape<D>>[] = [];
+		const pages: QueryResponse[] = [];
+		try {
+			const rpc = createClient(SyncService, await this.resolveTransport());
+			let after = compiled.after;
+			for (;;) {
+				// One deadline for the whole read: each page gets what is left of it,
+				// which Connect also sends to the server as the call's timeout.
+				const timeoutMs = deadline === undefined ? undefined : deadline - Date.now();
+				if (timeoutMs !== undefined && timeoutMs <= 0) throw deadlineFailure(where);
+				const resp = await rpc.query({
+					workspaceId,
+					entity: def.name,
+					predicate: wire.where ? condToProto(wire.where) : undefined,
+					orderBy: (wire.orderBy ?? []).map(orderKeyToProto),
+					limit: compiled.limit ?? 0,
+					offset: compiled.offset ?? 0,
+					// The wire field is bytes and the token a base64url string, so the
+					// two forms meet here and nowhere else.
+					after: after ? cursorToBytes(after) : new Uint8Array(0),
+					before: compiled.before ? cursorToBytes(compiled.before) : new Uint8Array(0),
+					facets: (wire.facets ?? []).map((f) => ({ path: f.by })),
+				}, {
+					...(signal === undefined ? {} : { signal }),
+					...(timeoutMs === undefined ? {} : { timeoutMs }),
+				});
+				// The query rode its own RPC, outside the sync cycle, so this is the
+				// only place its revision reaches the skew handshake.
+				this.coordinator?.observeServerRevision(resp.schemaRevision);
+				for (const rc of resp.rows) {
+					if (rc.body.case === 'value') {
+						const value = fromBinary(schema, rc.body.value);
+						sortOrderedFields(schema, value);
+						rows.push(rowOf(schema, rc.key, value, workspaceId, rc.version, rc.hidden));
+					}
+				}
+				pages.push(resp);
+				if (!opts.all || !resp.hasMore) break;
+				if (resp.endCursor.length === 0) {
+					throw new Error('queryServer: the server reported more rows but sent no cursor to read them');
+				}
+				after = cursorFromBytes(resp.endCursor);
+			}
+		} catch (err) {
+			throw serverQueryFailure(err, signal, where);
+		}
+		const first = pages[0]!;
+		const last = pages[pages.length - 1]!;
 		// A server query sees the whole entity, so the only thing that can make
 		// it partial is its own limit truncating the result. has_more says so
 		// exactly; the full-page test is the fallback for a server that predates
 		// the field, and it errs toward claiming LESS completeness — an exact-
-		// length final page reads as truncated, which is the safe direction.
+		// length final page reads as truncated, which is the safe direction. An
+		// `all` read stops only on a page without more, so it is whole.
 		const requested = compiled.limit ?? 0;
-		const bounded = resp.hasMore || (requested > 0 && rows.length >= requested);
+		const hasMore = opts.all ? false : first.hasMore;
+		const bounded = !opts.all
+			&& (first.hasMore || (requested > 0 && rows.length >= requested));
+		if (opts.includePending) {
+			rows = await this.withPendingRows(workspaceId, def, schema, compiled, {
+				rows,
+				hasMore,
+				...(window === undefined ? {} : { window }),
+			});
+		}
 		return withCoverage(
 			rows,
 			bounded
 				? { complete: false, bounds: [ 'window' ], limit: requested > 0 ? requested : rows.length }
 				: COMPLETE,
 			{
-				hasMore: resp.hasMore,
-				// The wire carries no match count, so the default total is the page
-				// itself; an opt-out reports undefined like the local paths do.
+				hasMore,
+				source: 'server',
+				// The wire carries no match count, so the default total is the rows
+				// returned; an opt-out reports undefined like the local paths do.
 				...(compiled.total === false ? { total: 'uncounted' as const } : {}),
+				// Every page folds its facets over the whole match set past its
+				// `after`, so the first page's are the read's.
 				...(compiled.facets === undefined
 					? {}
-					: { facets: facetsFromProto(compiled.facets, resp.facets, workspaceId) }),
-				...(resp.startCursor.length > 0
-					? { startCursor: cursorFromBytes(resp.startCursor) }
+					: { facets: facetsFromProto(compiled.facets, first.facets, workspaceId) }),
+				...(first.startCursor.length > 0
+					? { startCursor: cursorFromBytes(first.startCursor) }
 					: {}),
-				...(resp.endCursor.length > 0 ? { endCursor: cursorFromBytes(resp.endCursor) } : {}),
+				...(last.endCursor.length > 0 ? { endCursor: cursorFromBytes(last.endCursor) } : {}),
 			},
 		) as RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>;
+	}
+
+	/**
+	 * A server page with this client's unconfirmed writes in `workspaceId` on
+	 * top (see queryServer's `includePending`).
+	 */
+	private async withPendingRows<D extends DescMessage>(
+		workspaceId: string,
+		def: EntityDef,
+		schema: D,
+		compiled: CompiledQuery,
+		page: { rows: Row<MessageShape<D>>[]; hasMore: boolean; window?: PageWindow },
+	): Promise<Row<MessageShape<D>>[]> {
+		type T = MessageShape<D>;
+		const kv = await this.kv();
+		const { unconfirmed, patches } = await this.kvMutex.runShared(async () => {
+			const tx = await kv.read();
+			try {
+				const unconfirmed = await readUnconfirmedRows(tx, this.entityRegistry, def.name, workspaceId);
+				// A PATCH of a row the store does not hold wrote nothing to the
+				// overlay, but the server applies it to the row it holds, so the
+				// queue is the only place it can be read back from. Every other op
+				// always leaves an overlay record.
+				const patches = new Map<string, CrudMutation[]>();
+				for (const m of await readPending(tx, workspaceId)) {
+					const cruds = m.payload.case === 'crud'
+						? [ m.payload.value ]
+						: m.payload.case === 'batch'
+						? m.payload.value.mutations
+						: [];
+					for (const crud of cruds) {
+						if (crud.entity !== def.name || crud.op !== CrudOp.PATCH) continue;
+						if (unconfirmed.has(crud.key)) continue;
+						const list = patches.get(crud.key);
+						if (list === undefined) patches.set(crud.key, [ crud ]);
+						else list.push(crud);
+					}
+				}
+				return { unconfirmed, patches };
+			} finally {
+				tx.release();
+			}
+		});
+		const local = new Map<string, Row<T> | undefined>();
+		for (const [ key, row ] of unconfirmed) {
+			if (row === undefined) {
+				local.set(key, undefined);
+				continue;
+			}
+			const value = fromBinary(schema, row.v);
+			sortOrderedFields(schema, value);
+			local.set(key, rowOf(schema, key, value, workspaceId, row.version, row.hidden));
+		}
+		const mergers = this.entityRegistry.mergersFor(def.name);
+		const rewrite = (row: Row<T>): Row<T> | undefined => {
+			const queued = patches.get(row.key);
+			if (queued === undefined) return undefined;
+			let value = clone(schema, row.value);
+			for (const crud of queued) {
+				const next = clone(schema, value);
+				try {
+					mergeMask(schema, next, fromBinary(schema, crud.value), crud.fieldMask?.paths ?? [], mergers);
+					value = next;
+				} catch {
+					// A mask that does not apply to the server's row is a write the
+					// server refuses as well; the row shows without it.
+				}
+			}
+			sortOrderedFields(schema, value);
+			return { ...row, value };
+		};
+		const pending: PendingRows<T> = patches.size === 0 ? { local } : { local, rewrite };
+		return mergePending(page, pending, compiled, schema);
 	}
 
 	/**

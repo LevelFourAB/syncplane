@@ -36,6 +36,11 @@
  * | readable by the caller               | rejects with                   |                            |
  * | Blob bytes do not match the ref      | the `BlobError` `blobs.get()`  | `blob_corrupt`             |
  * |                                      | rejects with                   |                            |
+ * | Server query did not reach the server | the `ServerQueryError` that   | `unavailable`              |
+ * | (`reached: false`)                   | `queryServer()` and a server   |                            |
+ * |                                      | `query()` reject with          |                            |
+ * | Server query refused by the server   | the same `ServerQueryError`    | the server's code, else    |
+ * | (`reached: true`)                    |                                | `permission_denied`, `invalid_argument` or `internal` |
  * | Access to a workspace withdrawn      | `status().workspaces[id].access` | (no code — `'revoked'`)  |
  * | No grant in a workspace yet          | `status().workspaces[id].access` | (no code — `'none'`)     |
  * | Server/client schema revisions differ | `status().schemaSkew`         | (no code — see SchemaSkewInfo) |
@@ -252,7 +257,8 @@ export const CodeTextMergeFailed = 'text_merge_failed';
 /**
  * The server could not be reached, or did not answer in time. Transient by
  * definition — the sync loop retries with backoff. `SyncErrorInfo.transportCode`
- * carries the exact Connect code when a finer distinction is needed.
+ * carries the exact Connect code when a finer distinction is needed. Also the
+ * code of a `ServerQueryError` whose `reached` is false.
  */
 export const CodeUnavailable = 'unavailable';
 

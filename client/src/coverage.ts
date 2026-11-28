@@ -146,7 +146,15 @@ export type RowSet<
 	 * False for a read with no limit, which returned everything it matched.
 	 */
 	readonly hasMore: boolean;
+	/**
+	 * Where the rows came from: `'server'` for a server read (`queryServer`,
+	 * or a `query` whose `source` sent it to the server), else `'local'`.
+	 */
+	readonly source: ReadSource;
 };
+
+/** Which store answered a read; see RowSet.source. */
+export type ReadSource = 'local' | 'server';
 
 /** The coverage of a client that holds everything — full sync. */
 export const COMPLETE: Coverage = Object.freeze({ complete: true, bounds: [] });
@@ -193,6 +201,8 @@ export interface PageInfo {
 	startCursor?: QueryCursor;
 	endCursor?: QueryCursor;
 	hasMore?: boolean;
+	/** @defaultValue `'local'` */
+	source?: ReadSource;
 }
 
 /**
@@ -218,6 +228,7 @@ export function withCoverage<T>(
 		startCursor: hidden(page.startCursor),
 		endCursor: hidden(page.endCursor),
 		hasMore: hidden(page.hasMore ?? false),
+		source: hidden(page.source ?? 'local'),
 	}) as RowSet<T>;
 }
 

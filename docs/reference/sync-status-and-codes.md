@@ -38,6 +38,8 @@ The client reports failures and errors through specific channels based on their 
 | The server refused a blob upload                                                  | A `failed` `BlobStatus`, and the `BlobError` that `blobs.uploaded()` rejects with | `blob_refused`                                                                    |
 | A blob is not on the server, or the caller cannot read it                         | The `BlobError` that `blobs.get()` rejects with                                   | `blob_unavailable`                                                                |
 | Blob bytes from the server do not match the ref                                   | The `BlobError` that `blobs.get()` rejects with                                   | `blob_corrupt`                                                                    |
+| A server query did not reach the server, or passed its `timeoutMs`                | The `ServerQueryError` that `queryServer()` or a server `query()` rejects with    | `unavailable`, with `reached: false`                                              |
+| The server refused a server query                                                 | The `ServerQueryError` that `queryServer()` or a server `query()` rejects with    | Server error code, `permission_denied`, `invalid_argument`, or `internal`         |
 | Access to a workspace was withdrawn                                               | `status().workspaces[id].access` is `'revoked'`                                   | None                                                                              |
 | The caller holds no permission in a workspace yet                                 | `status().workspaces[id].access` is `'none'`                                      | None                                                                              |
 | Server and client schema revisions differ                                         | `status().schemaSkew`                                                             | None                                                                              |
@@ -50,6 +52,7 @@ Failure reporting channels operate with different lifecycles:
 - `TextHandle.status()` and `TextHandle.onError`: Report errors on an individual live text handle without affecting client status.
 - `Room.status()`, `Room.onError`, and `RoomSendError`: Report errors on an individual open room without affecting client status.
 - `BlobStatus` and `BlobError`: Report errors on an individual blob without affecting client status.
+- `ServerQueryError`: Reports the failure of one server read without affecting client status. `reached` tells a server that was not reached from one that answered with an error. `query()` with `source: 'auto'` returns the local result in place of a `ServerQueryError` whose `reached` is `false`. See [`ServerQueryError`](typescript-client.md#serverqueryerror).
 
 Workspace access has these values:
 

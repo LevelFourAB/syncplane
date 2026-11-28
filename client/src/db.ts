@@ -13,6 +13,7 @@ import type {
 	HoldOptions,
 	MaskedPatchOptions,
 	PatchOptions,
+	QueryOptions,
 	UpdateOptions,
 	UpdateRecipe,
 	WorkspaceClient,
@@ -35,6 +36,7 @@ import type {
 import type { CaseValues, RefTargetOf } from './query/types.js';
 import type { Row } from './read.js';
 import type { Include } from './refs.js';
+import type { ServerQueryOptions } from './serverquery.js';
 import type { TextHandle } from './text/handle.js';
 import type { WatchCallback, WatchHandle, WatchOptions } from './watch.js';
 
@@ -131,23 +133,25 @@ export interface EntityApi<D extends DescMessage> {
 	 * predicate can match. Throws in a transaction.
 	 */
 	coverageOf(where?: (w: QueryRef<MessageShape<D>>) => Cond): Coverage;
+	/**
+	 * {@link SyncClient.query} for this entity. Inside a transaction only the
+	 * `'local'` source is available; another one throws.
+	 */
 	query<const Q extends Query<MessageShape<D>>>(
 		q: Q,
-		opts?: { include?: Include },
+		opts?: QueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>>;
 	/**
 	 * Runs the query AGAINST THE SERVER instead of the local store — the way to
 	 * reach rows partial sync did not bring down (search across everything, open
-	 * an id that is not in the current view).
-	 *
-	 * Results are server-state snapshots: not merged with the optimistic
-	 * overlay, not stored locally, and they never feed watchers. Requires
-	 * connectivity. Ordering matches the local evaluator exactly.
+	 * an id that is not in the current view). See {@link SyncClient.queryServer}
+	 * for the options, the errors and what `includePending` adds.
 	 *
 	 * Unavailable inside a transaction, which has no network of its own.
 	 */
 	queryServer<const Q extends Query<MessageShape<D>>>(
 		q: Q,
+		opts?: ServerQueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>>;
 	/**
 	 * Groups the matching rows by one path and counts each group — a board
@@ -286,12 +290,13 @@ interface SchemaApi {
 	query<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
-		opts?: { include?: Include },
+		opts?: QueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>>;
 	/** Absent on facades with no transport of their own (transactions). */
 	queryServer?<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
+		opts?: ServerQueryOptions,
 	): Promise<RowSet<MessageShape<D>, TotalOf<Q>, FacetsOf<Q>>>;
 	groupCount<D extends DescMessage>(
 		schema: D,
@@ -443,14 +448,21 @@ export function buildEntityApis<E extends readonly DescMessage[]>(
 				if (!client.coverageOf) throw unavailable(key, 'coverageOf', 'coverage reports');
 				return client.coverageOf(schema, where);
 			},
-			query: (q, opts) => client.query(schema, q, opts),
-			queryServer: (q) => {
+			query: (q, opts) => {
+				// A transaction's own query knows no source and would read locally
+				// whatever it was asked for.
+				if ((opts?.source ?? 'local') !== 'local' && !client.queryServer) {
+					throw unavailable(key, 'query', 'server queries');
+				}
+				return client.query(schema, q, opts);
+			},
+			queryServer: (q, opts) => {
 				if (!client.queryServer) {
 					throw new Error(
 						`client.db.${key}.queryServer: server queries are not available in transactions`,
 					);
 				}
-				return client.queryServer(schema, q);
+				return client.queryServer(schema, q, opts);
 			},
 			groupCount: (q) => client.groupCount(schema, q),
 			distinct: (q) => client.distinct(schema, q),

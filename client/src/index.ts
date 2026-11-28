@@ -34,6 +34,8 @@ export type {
 	MutatorMirror,
 	QueryAcross,
 	QueryAllOptions,
+	QueryOptions,
+	QuerySource,
 	RejectionInfo,
 	RejectionTarget,
 	RemoveWorkspaceOptions,
@@ -83,7 +85,7 @@ export {
 } from './codes.js';
 export type { RejectionCode, SyncErrorCode } from './codes.js';
 export { coverageOfEntity } from './coverage.js';
-export type { Coverage, CoverageBound, ReadonlyRowSet, RowSet } from './coverage.js';
+export type { Coverage, CoverageBound, ReadonlyRowSet, ReadSource, RowSet } from './coverage.js';
 export type {
 	EntityApi,
 	EntityApis,
@@ -171,6 +173,8 @@ export type {
 export { fetchSchema, registerSchema } from './schema/admin.js';
 export type { RegisterOptions, RegisterResult } from './schema/admin.js';
 export * as schema from './schema/builder.js';
+export { ServerQueryError } from './serverquery.js';
+export type { ServerQueryOptions, ServerReadOptions } from './serverquery.js';
 // Exported so an app that changes storagePrefix can name (and delete) the
 // database the previous prefix left behind.
 export { DEFAULT_STORAGE_PREFIX, storageNames } from './storagenames.js';

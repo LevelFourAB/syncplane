@@ -171,16 +171,16 @@ All local read operations merge the optimistic local overlay over confirmed serv
 await client.get(Todo, key):    Promise<MessageShape<D> | undefined>
 await client.getRow(Todo, key): Promise<Row<MessageShape<D>> | undefined>
 await client.scan(Todo):        Promise<RowSet<MessageShape<D>>>
-await client.query(Todo, q, { include? }): Promise<RowSet<MessageShape<D>>>
-await client.queryServer(Todo, q):         Promise<RowSet<MessageShape<D>>>  // server push-down; NOT merged with overlay
-client.coverageOf(Todo, where?):           Coverage                          // no read; see Coverage
+await client.query(Todo, q, QueryOptions?):             Promise<RowSet<MessageShape<D>>>
+await client.queryServer(Todo, q, ServerQueryOptions?): Promise<RowSet<MessageShape<D>>>  // server push-down
+client.coverageOf(Todo, where?):                        Coverage                          // no read; see Coverage
 
 // Entity facade (identical semantics)
 await client.db.todo.get(key)
 await client.db.todo.getRow(key)
 await client.db.todo.scan()
-await client.db.todo.query(q, { include? })
-await client.db.todo.queryServer(q)
+await client.db.todo.query(q, QueryOptions?)
+await client.db.todo.queryServer(q, ServerQueryOptions?)
 client.db.todo.coverageOf(where?)
 
 // Cross-workspace
@@ -206,6 +206,7 @@ type RowSet<T> = Row<T>[] & {
 	readonly startCursor?: QueryCursor; // position of first row; absent when empty
 	readonly endCursor?: QueryCursor; // position of last row
 	readonly hasMore: boolean; // matches remain past limit
+	readonly source: 'local' | 'server'; // which store answered
 };
 ```
 
@@ -213,6 +214,68 @@ type RowSet<T> = Row<T>[] & {
 Passing `total: false` in the query disables counting, returning `undefined` for `total`.
 `startCursor` and `endCursor` are base64url-encoded `QueryCursor` tokens.
 Cross-workspace reads (`queryAll`, `scanAll`) do not generate cursors.
+`source` is `'server'` for a result of `queryServer`, or of a `query` that read the server, and `'local'` for every other read.
+
+### Query options
+
+`query` and `queryServer` take an options object as the last argument.
+`signal` and `timeoutMs` (`ServerReadOptions`) apply to a read of the server only.
+
+```ts
+interface ServerReadOptions {
+	signal?: AbortSignal; // cancels the request; rejects with signal.reason
+	timeoutMs?: number; // limit for the whole read; 0 or less sets no limit
+}
+
+interface ServerQueryOptions extends ServerReadOptions {
+	all?: boolean; // read every page; default false
+	includePending?: boolean; // put unconfirmed local writes on top; default false
+}
+
+type QuerySource = 'local' | 'server' | 'auto';
+
+interface QueryOptions extends ServerReadOptions {
+	include?: Include;
+	source?: QuerySource; // default 'local'
+}
+```
+
+| Option           | Behavior                                                                                                                                                                                                                                                                                         |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `signal`         | Aborting cancels the request. The read rejects with `signal.reason` (an `AbortError` `DOMException` by default), not with a `ServerQueryError`. An aborted signal rejects before a request is sent.                                                                                              |
+| `timeoutMs`      | Time limit in milliseconds for the whole read, all pages of an `all` read included. When it passes, the request is cancelled and the read rejects with a `ServerQueryError` (`reached: false`, `transportCode: 'DeadlineExceeded'`).                                                             |
+| `all`            | Requests page after page, each after the last row of the one before, until the server reports no more. The result has `hasMore: false` and complete coverage. `limit` is the page size (the server's maximum when absent); `after` is the start. `offset` or `before` throws an `Error`.         |
+| `includePending` | Puts this client's unconfirmed writes in the workspace on top of the server's rows. A changed row shows its local value, `version` and `hidden`, and stays only while it matches and sorts inside the page. A deleted row is removed. A created row that matches is added. See the limits below. |
+| `source`         | `'local'` reads the local store. `'server'` is `queryServer` with `includePending`. `'auto'` reads locally when `coverageOf` the query's `where` is complete, and otherwise the server; when the client is offline or the server is not reached, it returns the local result.                    |
+| `include`        | Hydrates references from the local store, for local rows and server rows alike.                                                                                                                                                                                                                  |
+
+Limits of `includePending`:
+
+- On a page cut by `limit`, a local row is added only when it sorts between the page's first and last server rows, so the page can hold more or fewer rows than `limit`. The cursors stay the server's. With `all` the result is exact.
+- A row the client holds shows its local value, also where the server holds a newer value of a field the client has not pulled yet.
+- A PATCH of a row the client does not hold is applied to the row the server returns. A row such a PATCH makes match is not added.
+- A `matches()` condition across a reference counts as unknown: a server row stays unless the rest of the predicate rules it out, and a local row is added only when the rest of the predicate admits it.
+- `total` counts the rows returned; facet counts are the server's.
+
+For `source: 'auto'`, "offline" means that `start()` was called, `status().online` is `false` and `status().lastError` is set — the same condition that resolves a hold's `ready` with `'offline'`. Offline, no request is sent.
+A server read from `query` answers one page, as `queryServer` without `all` does.
+
+### `ServerQueryError`
+
+A server read (`queryServer`, or `query` with `source` `'server'` or `'auto'`) that fails rejects with a `ServerQueryError`, unless the caller's signal aborted it.
+It extends `Error` with `reached`, `code`, `transportCode`, `workspaceId` and `entity`, and keeps the original failure as `cause`.
+
+| Failure                                                               | `reached` | `code`                                                    | `transportCode`                               |
+| --------------------------------------------------------------------- | --------- | --------------------------------------------------------- | --------------------------------------------- |
+| Connection refused, DNS or CORS failure, server unavailable           | `false`   | `unavailable`                                             | `Unavailable`, `Unknown`, or absent           |
+| `timeoutMs` passed                                                    | `false`   | `unavailable`                                             | `DeadlineExceeded`                            |
+| Request cancelled by the transport                                    | `false`   | `unavailable`                                             | `Canceled`                                    |
+| The server answered with an error tagged with a code                  | `true`    | the server's code, for example `workspace_access_revoked` | the Connect code name                         |
+| The server answered `PermissionDenied` or `InvalidArgument`, untagged | `true`    | `permission_denied` or `invalid_argument`                 | `PermissionDenied` or `InvalidArgument`       |
+| The server answered with another error, untagged                      | `true`    | `internal`                                                | the Connect code name, for example `NotFound` |
+
+`Unknown` counts as not reached only when the failure carries no response headers, which is how connect-web reports a fetch that got no response.
+With `source: 'auto'`, a `ServerQueryError` whose `reached` is `false` does not reject: the local result is returned.
 
 ### Grouped reads: counts and distinct values
 
@@ -320,7 +383,7 @@ interface Row<T = unknown> {
 - `workspaceId` identifies the originating workspace in cross-workspace results.
 - `hidden` names, by accessor name with a oneof by its own name, the fields the server did not send because a [field guard](proto-options.md#who-reads-a-guarded-field) hides them from the caller. Each reads as its zero value in `value`. The property is absent when the caller reads every field. It follows the server-confirmed row, so a local write does not remove a name from it, and a watcher receives a new `Row` when it changes.
 - A text handle on a hidden field rejects with an `Error` when it opens.
-- `queryServer` queries the server directly without merging local overlay state.
+- `queryServer` queries the server directly. It merges local overlay state only with `includePending` (see [Query options](#query-options)).
   The client does not cache results locally, and results do not update watchers.
   The method is unavailable inside `transact`.
   A [secondary index](proto-options.md#secondary-indexes) serves server queries when one matches the predicate and ordering.
@@ -2237,6 +2300,7 @@ render their empty snapshot, since the data lives in the browser's store.
 - [Storage names](#storage-names): `storageNames`, `DEFAULT_STORAGE_PREFIX`, `StorageNames`.
 - Subscription builder: `subscription`, `SubscriptionSpec`.
 - [Observability](telemetry.md#the-typescript-client): `SyncEvent`, `PushEvent`, `PullEvent`, `BootstrapEvent`, `RebaseEvent`, `PokeEvent`, `StreamEvent`, `LeadershipEvent`, `ResequenceEvent`, `QueryEvent`, `SyncEventHandler`, `SyncEventOutcome`, `QueryDeclineReason`.
+- [Server reads](#query-options): `ServerQueryError`, `ServerQueryOptions`, `ServerReadOptions`, `QueryOptions`, `QuerySource`, `ReadSource`.
 - [Rooms](#rooms-presence-and-broadcast): `jsonCodec`, `RoomSendError`, `Room`, `Peer`, `RoomCodec`, `RoomError`, `RoomMessage`, `RoomOptions`, `RoomStatus`.
 - [Blobs](#blobs): `BlobError`, `BlobErrorCode`, `BlobProgress`, `BlobPutOptions`, `BlobRef`, `BlobRefLike`, `BlobStatus`, `ClientBlobs`, `WorkspaceBlobs`, `isBlobDigest`, `BLOB_CHUNK_SIZE`.
 - Error codes: `CodeConflict`, `CodeInvalidArgument`, `CodePermissionDenied`, `CodePoisonDropped`, `CodeRoomDropped`, `CodeRoomOffline`, `CodeRoomClosed`, `CodeBlobRefused`, `CodeBlobUnavailable`, `CodeBlobCorrupt`.

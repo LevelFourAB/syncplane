@@ -431,6 +431,53 @@ export async function readMergedRowsWithVersion(
 	return out;
 }
 
+/**
+ * The rows of one entity in one workspace that local writes not yet
+ * confirmed have changed — the overlay and the optimistic text log — as the
+ * merged view shows them, by key. A row deleted locally maps to undefined,
+ * whether or not the store holds its confirmed base. Rows the queue names but
+ * the overlay could not apply to (a PATCH of a row the store does not hold)
+ * are absent.
+ */
+export async function readUnconfirmedRows(
+	tx: KVRead,
+	registry: EntityRegistry,
+	entity: string,
+	workspaceId: string,
+): Promise<Map<string, MergedRow | undefined>> {
+	const out = new Map<string, MergedRow | undefined>();
+	const live: string[] = [];
+	const prefix = overlayWsPrefix(entity, workspaceId);
+	for await (const [ k, v ] of tx.scan(prefix)) {
+		const key = k.slice(prefix.length);
+		if ((v as OverlayRecord).del) out.set(key, undefined);
+		else live.push(key);
+	}
+	if (registry.textPathsOf(entity).length > 0) {
+		// A keystroke appends to the text log without writing an overlay record,
+		// so these rows are in the log alone.
+		const known = new Set(live);
+		const entityPrefix = overlayTextPrefix(entity);
+		for await (const [ k ] of tx.scan(overlayTextWsPrefix(entity, workspaceId))) {
+			const parts = splitOverlayTextSuffix(k.slice(entityPrefix.length));
+			if (parts === undefined || out.has(parts.key) || known.has(parts.key)) continue;
+			known.add(parts.key);
+			live.push(parts.key);
+		}
+	}
+	const rows = await readMergedRowsWithVersion(
+		tx,
+		registry,
+		entity,
+		live.map((key) => ({ workspaceId, key })),
+	);
+	for (let i = 0; i < live.length; i++) {
+		const row = rows[i];
+		if (row !== undefined) out.set(live[i]!, row);
+	}
+	return out;
+}
+
 /** A merged-view row plus the workspace it belongs to. */
 export interface ScopedRow extends MergedRow {
 	workspaceId: string;
