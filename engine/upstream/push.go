@@ -304,7 +304,9 @@ func recordResults(st stateTx, q *queueMeta, bt batch, wr *syncplanev1.Workspace
 func (w *workspace) push(ctx context.Context) error {
 	for {
 		if !w.ackKnown.Load() || w.blocked() {
-			return nil
+			// Nothing goes out, but Status.Pending must still count the
+			// writes held back, and only a transaction reads them.
+			return w.refresh(ctx)
 		}
 		var bt batch
 		var low uint64
