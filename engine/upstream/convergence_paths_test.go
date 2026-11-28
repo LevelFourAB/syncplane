@@ -155,7 +155,7 @@ var _ = Describe("Origin answers", Label("convergence"), func() {
 		sk := newSkew()
 		o, n := sk.link()
 		Expect(n.status().SchemaRevision).To(Equal("r2"))
-		Expect(n.status().SchemaSkew).To(Equal(&upstream.SchemaSkew{Local: "r1", Origin: "r2", Action: upstream.SkewWarn}))
+		Eventually(skewOf(n)).Should(Equal(&upstream.SchemaSkew{Local: "r1", Origin: "r2", Action: upstream.SkewWarn}))
 
 		// A local PATCH of the field both schemas know, then a concurrent
 		// origin edit of the field only the origin knows.
@@ -213,7 +213,7 @@ var _ = Describe("Origin answers", Label("convergence"), func() {
 		addConv(n)
 		local, origin := n.srv.SchemaRevision(), o.srv.SchemaRevision()
 		Expect(local).NotTo(Equal(origin))
-		Expect(n.status().SchemaSkew).To(Equal(&upstream.SchemaSkew{Local: local, Origin: origin, Action: upstream.SkewBlock}))
+		Eventually(skewOf(n)).Should(Equal(&upstream.SchemaSkew{Local: local, Origin: origin, Action: upstream.SkewBlock}))
 
 		_, err = n.ws().Put(ctx, sk.older("g2", "held"))
 		Expect(err).NotTo(HaveOccurred())
@@ -261,7 +261,7 @@ var _ = Describe("Origin answers", Label("convergence"), func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 		addConv(n)
-		Expect(n.status().SchemaSkew).NotTo(BeNil())
+		Eventually(skewOf(n)).ShouldNot(BeNil())
 
 		_, err = n.ws().Put(ctx, sk.older("g2", "held"))
 		Expect(err).NotTo(HaveOccurred())
@@ -494,6 +494,13 @@ func newSkew() *skew {
 
 // link starts an origin at revision r2 holding gadget g1 {name a, extra 7}
 // and a node at revision r1 linked to it and caught up.
+// skewOf returns a poll of n's Status.SchemaSkew. The worker decides on a
+// skew after the catch-up that learns the origin's revision, so a Flush or a
+// WaitCaughtUp can return before the decision shows in the status.
+func skewOf(n *cnode) func() *upstream.SchemaSkew {
+	return func() *upstream.SchemaSkew { return n.status().SchemaSkew }
+}
+
 func (sk *skew) link() (*corigin, *cnode) {
 	GinkgoHelper()
 	o := newCOrigin(server.WithSchemaRevision("r2"))
