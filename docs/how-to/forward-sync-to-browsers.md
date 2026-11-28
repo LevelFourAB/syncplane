@@ -146,6 +146,34 @@ Set `Config.WriteMode` to `upstream.ModeWriteThrough` when browsers must get the
 
 Declare a mutator on the local server to show its result at once. Its rows are a prediction, and the origin's result replaces them. A mutator that only the origin declares also works: the local server forwards it and answers the browser at once, and the rows arrive from the origin a moment later. See [Custom mutations: mirror or forward](../explanation/chained-sync.md#custom-mutations-mirror-or-forward).
 
+## Grow the scope before a browser reads
+
+When the link holds only part of a workspace, a browser that opens a new page can need rows the local server does not have yet. `SetSubscriptions` returns before the origin sends them. If you tell the browser to read at once, it reads the old scope and must sync again.
+
+1. **Widen the link's scope.**
+
+   ```go
+   if err := link.SetSubscriptions(ctx, "acme", subs...); err != nil {
+   	return err
+   }
+   ```
+
+2. **Wait until the origin delivered it.**
+
+   ```go
+   waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+   defer cancel()
+   if err := link.WaitCaughtUp(waitCtx, "acme"); err != nil {
+   	return err // context.DeadlineExceeded while the origin cannot be reached
+   }
+   ```
+
+   `WaitCaughtUp` returns when the local server holds every row the new scope admits. It keeps waiting while the origin cannot be reached, so always give it a deadline.
+
+3. **Tell the browser that the page is ready.** Its next pull from the local server, or its `syncNow()`, gets the rows.
+
+The same wait after `AddWorkspace` returns when the workspace's first snapshot is local.
+
 ## Verify
 
 1. Open a browser against the local server and another against the origin, in the same workspace.

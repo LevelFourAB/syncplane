@@ -7,8 +7,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"time"
 
 	todov1 "github.com/levelfourab/syncplane/engine/gen/example/todo/v1"
+	syncplanev1 "github.com/levelfourab/syncplane/engine/gen/syncplane/v1"
+	"github.com/levelfourab/syncplane/engine/query"
 	"github.com/levelfourab/syncplane/engine/server"
 	"github.com/levelfourab/syncplane/engine/storage/sqlitestore"
 	"github.com/levelfourab/syncplane/engine/upstream"
@@ -82,4 +85,27 @@ func Example() {
 	}
 	fmt.Println(row.Value.GetTitle())
 	// Output: buy milk
+}
+
+// ExampleLink_WaitCaughtUp widens what a link holds of a workspace and waits
+// for the origin to deliver the new rows before a downstream client reads
+// them.
+func ExampleLink_WaitCaughtUp() {
+	ctx := context.Background()
+	var link *upstream.Link // built with New and started with Start, as in Example
+
+	err := link.SetSubscriptions(ctx, "demo", &syncplanev1.Subscription{
+		Entity:    "todo",
+		Predicate: query.Eq("completed", false),
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := link.WaitCaughtUp(waitCtx, "demo"); err != nil {
+		log.Fatal(err)
+	}
+	// The local engine holds the open todos: tell the downstream client to
+	// read.
 }

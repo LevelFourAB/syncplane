@@ -184,6 +184,9 @@ type status struct {
 	skew *SchemaSkew
 	// boot is the progress of the running bootstrap, nil when none runs.
 	boot *BootstrapProgress
+	// liveGen is the subscription generation the workspace last caught up
+	// under.
+	liveGen uint64
 }
 
 func (s *status) state() State {

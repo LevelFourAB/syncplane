@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 
@@ -283,6 +284,40 @@ func (l *Link) Flush(ctx context.Context, workspaceID string) error {
 		}
 		return false, nil
 	})
+}
+
+// WaitCaughtUp blocks until a linked workspace has caught up with the origin
+// under the subscriptions in force when the call is made, or under later
+// ones. After it returns nil, the local engine holds every row those
+// subscriptions admit as the origin held it at the catch-up, with the local
+// writes the origin has not confirmed on top. A call made after AddWorkspace
+// or SetSubscriptions returned waits for that scope.
+//
+// It returns nil at once when the workspace is caught up. While the origin
+// cannot be reached (StateOffline) or grants no access (StateNoAccess), it
+// keeps waiting, as the link retries; bound the wait with ctx.
+//
+// It returns ErrNotStarted before Start, ErrClosed after Close or when the
+// link closes while it waits, ErrNotLinked for a workspace the link does not
+// sync or one removed while it waits, ErrRevoked once the origin revoked the
+// workspace, the status's LastError for a StateFailed workspace (ErrNotLinked
+// when its link state was deleted), and ctx's error when ctx ends first.
+func (l *Link) WaitCaughtUp(ctx context.Context, workspaceID string) error {
+	if _, err := l.running(); err != nil {
+		return err
+	}
+	w := l.workspace(workspaceID)
+	if w == nil {
+		return ErrNotLinked
+	}
+	err := w.waitCaughtUp(ctx, w.gen())
+	if errors.Is(err, ErrClosed) {
+		// The worker also ends when the workspace is removed.
+		if _, rerr := l.running(); rerr == nil {
+			return ErrNotLinked
+		}
+	}
+	return err
 }
 
 // Await blocks until the origin has decided the local write that took local

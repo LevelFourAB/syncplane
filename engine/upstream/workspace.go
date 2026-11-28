@@ -381,15 +381,27 @@ func (w *workspace) observeHead(head uint64) {
 
 // update changes the status and reports a change to Config.OnStatus.
 func (w *workspace) update(fn func(*status)) {
+	w.report(w.change(fn))
+}
+
+// change changes the status and wakes waiters; it reports nothing. It
+// returns the new status and whether it differs from the last one.
+func (w *workspace) change(fn func(*status)) (Status, bool) {
 	w.vmu.Lock()
+	defer w.vmu.Unlock()
 	fn(&w.st)
 	cur := w.statusLocked()
 	changed := !sameStatus(cur, w.last)
 	w.last = cur
-	if changed {
-		w.broadcastLocked()
-	}
-	w.vmu.Unlock()
+	// Waiters read more than the reported status, liveGen included, so wake
+	// them on every change.
+	w.broadcastLocked()
+	return cur, changed
+}
+
+// report hands a changed status to Config.OnStatus. The caller holds no
+// lock of the workspace, so the callback may call back into the link.
+func (w *workspace) report(cur Status, changed bool) {
 	if changed && w.l.cfg.OnStatus != nil {
 		w.l.cfg.OnStatus(cur)
 	}
@@ -804,8 +816,33 @@ func (w *workspace) gen() uint64 {
 // caughtUp marks the workspace live, if its subscriptions are still those of
 // generation gen.
 func (w *workspace) caughtUp(gen uint64) {
-	if w.gen() != gen {
+	// The check and the change both under w.mu, as SetSubscriptions changes
+	// the generation and clears live under it: a catch-up of a replaced
+	// generation that checked first cannot mark the new one live after.
+	w.mu.Lock()
+	if w.subGen != gen {
+		w.mu.Unlock()
 		return
 	}
-	w.update(func(s *status) { s.live, s.offline, s.noAccess, s.lastErr = true, false, false, nil })
+	cur, changed := w.change(func(s *status) {
+		s.live, s.liveGen, s.offline, s.noAccess, s.lastErr = true, gen, false, false, nil
+	})
+	w.mu.Unlock()
+	w.report(cur, changed)
+}
+
+// waitCaughtUp blocks until the workspace has caught up under subscription
+// generation gen or a later one.
+func (w *workspace) waitCaughtUp(ctx context.Context, gen uint64) error {
+	return w.waitView(ctx, func() (bool, error) {
+		switch {
+		case w.st.failed:
+			return false, w.st.failErr
+		case w.st.revoked:
+			return false, ErrRevoked
+		}
+		// live, not StateLive: a failed push after the catch-up reports
+		// StateOffline, and the rows are still those of the catch-up.
+		return w.st.live && w.st.liveGen >= gen, nil
+	})
 }

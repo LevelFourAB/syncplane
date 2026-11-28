@@ -38,8 +38,8 @@ var (
 	ErrClosed = errors.New("upstream: link closed")
 	// ErrNotLinked is returned for a workspace the link does not sync.
 	ErrNotLinked = errors.New("upstream: workspace not linked")
-	// ErrRevoked is returned by Flush, Await and Receipt.Wait for a workspace
-	// the origin refused for good.
+	// ErrRevoked is returned by Flush, Await, WaitCaughtUp and Receipt.Wait
+	// for a workspace the origin refused for good.
 	ErrRevoked = errors.New("upstream: workspace access revoked")
 	// ErrUnknownWrite is returned by Await for a local sequence the link holds
 	// no record of: a write that forwarded nothing, one confirmed before the
@@ -395,7 +395,8 @@ func (l *Link) ClientID() string {
 // with the given subscriptions; none means every row of every bound entity.
 // The link persists the workspace and its subscriptions, so a later Start
 // resumes it. Adding a linked workspace sets its subscriptions; adding a
-// revoked one asks the origin again.
+// revoked one asks the origin again. WaitCaughtUp waits for the first
+// snapshot.
 //
 // The origin decides what the workspace holds: when its first snapshot
 // arrives, every local row of a bound entity that the snapshot does not carry
@@ -500,8 +501,9 @@ func (l *Link) AddWorkspaceWith(ctx context.Context, workspaceID string, opts Ad
 // means every row of every bound entity. The origin sends what enters the new
 // scope and removes what leaves it. A local write to a row outside the scope
 // is forwarded as any other; the row shows locally until the origin confirms
-// the write, and then leaves the local engine, as the origin does not send it. It returns ErrNotLinked for a workspace
-// the link does not sync.
+// the write, and then leaves the local engine, as the origin does not send it.
+// It returns before the origin sent the new scope; WaitCaughtUp waits for it.
+// It returns ErrNotLinked for a workspace the link does not sync.
 func (l *Link) SetSubscriptions(ctx context.Context, workspaceID string, subs ...*syncplanev1.Subscription) error {
 	if err := l.checkSubs(subs); err != nil {
 		return err
