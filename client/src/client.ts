@@ -74,6 +74,7 @@ import {
 } from './coverage.js';
 import { buildEntityApis, type EntityApis } from './db.js';
 import { reconcileStoreEntities, syncableEntities } from './entities.js';
+import { changedEntities, type EntitiesChange, entitiesChangeFor } from './entitieschange.js';
 import { debugVerifyTouchesEnv } from './env.js';
 import {
 	type CrudMutation,
@@ -291,7 +292,7 @@ import {
 	type RefClient,
 	resolveReverse,
 } from './refs.js';
-import { reportError, reportMisuse, safeInvoke, safeRun } from './report.js';
+import { reportError, reportMisuse, safeInvoke } from './report.js';
 import { createRoom, type Room, type RoomOptions } from './room.js';
 import {
 	abortReason,
@@ -1708,6 +1709,15 @@ export interface WorkspaceClient<E extends readonly DescMessage[] = readonly Des
 	canRedo(): boolean;
 	onUndoChange(cb: () => void): () => void;
 	/**
+	 * Subscribes to the commits that write rows of `entities` in this
+	 * workspace. Returns an unsubscribe function. See
+	 * {@link SyncClient.onEntitiesChange}.
+	 */
+	onEntitiesChange(
+		entities: readonly (string | DescMessage)[],
+		cb: (change: EntitiesChange) => void,
+	): () => void;
+	/**
 	 * Opens a nested undo scope: a view of this workspace whose writes record
 	 * their inverses on a private stack instead of this one's. Reads,
 	 * subscriptions, the pending queue and the push are all shared and
@@ -2251,6 +2261,13 @@ class WorkspaceScope<E extends readonly DescMessage[]> implements WorkspaceClien
 	onUndoChange(cb: () => void): () => void {
 		return this.undoMgr?.onChange(cb) ?? (() => {});
 	}
+
+	onEntitiesChange(
+		entities: readonly (string | DescMessage)[],
+		cb: (change: EntitiesChange) => void,
+	): () => void {
+		return this.client.onEntitiesChange(this.workspaceId, entities, cb);
+	}
 }
 
 /**
@@ -2626,7 +2643,7 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	private accessListeners = new Set<(workspaceId: string) => void>();
 	/** onEntitiesChange listeners; see fireAccessChange. */
 	private entitiesListeners = new Set<
-		{ workspaceId: string; entities: ReadonlySet<string>; cb: () => void }
+		{ workspaceId: string; entities: ReadonlySet<string>; cb: (change: EntitiesChange) => void }
 	>();
 	/**
 	 * Per workspace, the summary accessSummaryIn last decided, against the
@@ -3665,11 +3682,12 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	 * of one of the listener's entities in its workspace.
 	 */
 	private fireAccessChange(touched: TouchSet): void {
-		for (const listener of [ ...this.entitiesListeners ]) {
-			for (const { workspaceId, entity } of touched.pairs()) {
-				if (workspaceId !== listener.workspaceId || !listener.entities.has(entity)) continue;
-				safeRun(listener.cb, 'onEntitiesChange');
-				break;
+		if (this.entitiesListeners.size > 0) {
+			const changed = changedEntities(touched);
+			const nameOf = (schema: DescMessage) => this.entityRegistry.bySchema(schema).name;
+			for (const listener of [ ...this.entitiesListeners ]) {
+				const change = entitiesChangeFor(changed, listener.workspaceId, listener.entities, nameOf);
+				if (change !== undefined) safeInvoke(listener.cb, change, 'onEntitiesChange');
 			}
 		}
 		if (this.accessListeners.size === 0) return;
@@ -4454,16 +4472,49 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	}
 
 	/**
-	 * Subscribes to commits, by this tab or another tab sharing the store,
-	 * that write a row of one of `entities` in `workspaceId`, locally or from
-	 * the server. `cb` runs once for each such commit. Returns an unsubscribe
-	 * function.
-	 * @internal useCan follows the rows that a prediction of a delete reads
-	 * with it, which onAccessChange does not report.
+	 * Subscribes to the commits that write rows of `entities` in
+	 * `workspaceId`. Returns an unsubscribe function.
+	 *
+	 * `cb` runs once for each commit to the local store that writes one or
+	 * more rows of the listed entities in the workspace: a local write,
+	 * transaction, undo or redo; the ack or rollback of a queued write; a pull
+	 * or bootstrap from the server; a removal of the workspace with `purge`;
+	 * and each of these when another tab or client that shares the store makes
+	 * the commit. `change` holds only the listed entities that the commit
+	 * wrote, with the keys of their written rows.
+	 *
+	 * The keys of an entity are `'unknown'` when the commit replaces or
+	 * removes rows of it without a list of them: a bootstrap, a change of the
+	 * subscriptions that drops the entity, a purge, or a reset of the local
+	 * store. They are also `'unknown'` for each listed entity when this tab
+	 * missed the commits of other tabs, and for the commits of a tab of an
+	 * older build. Read the entity again when the keys are `'unknown'`. A
+	 * bootstrap can report an entity more than once while its rows arrive.
+	 *
+	 * It reports writes, not changes of value: a write that stores the value
+	 * a row already has, or an ack that leaves the merged row as it was, can
+	 * report the row. `cb` runs after the commit is in the store, so a read
+	 * from it sees the commit; its order relative to watcher callbacks is not
+	 * set. An exception that `cb` throws is reported on the console and does
+	 * not stop the other listeners.
+	 *
+	 * An entity is named by its entity name or by its schema. A name that no
+	 * entity has is never reported; a schema that the client does not register
+	 * throws. With no entities, `cb` never runs.
 	 */
-	onEntitiesChange(workspaceId: string, entities: readonly string[], cb: () => void): () => void {
-		const listener = { workspaceId, entities: new Set(entities), cb };
+	onEntitiesChange(
+		workspaceId: string,
+		entities: readonly (string | DescMessage)[],
+		cb: (change: EntitiesChange) => void,
+	): () => void {
+		const names = new Set(
+			entities.map((e) => typeof e === 'string' ? e : this.entityRegistry.bySchema(e).name),
+		);
+		const listener = { workspaceId, entities: names, cb };
 		this.entitiesListeners.add(listener);
+		// The commits of other tabs reach this tab through the watcher hub, which
+		// otherwise opens on the first read, watch or write.
+		if (!this.closed) void this.hub().catch(() => {});
 		return () => {
 			this.entitiesListeners.delete(listener);
 		};

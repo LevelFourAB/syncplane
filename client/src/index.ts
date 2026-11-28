@@ -94,6 +94,7 @@ export type {
 	ForwardRefAccessor,
 	ReverseRelAccessor,
 } from './db.js';
+export type { ChangedKeys, EntitiesChange } from './entitieschange.js';
 // Console devtools: attach next to the client's construction; everything else
 // is reached through the returned (or globalThis-published) handle.
 export { attachDevtools } from './devtools.js';

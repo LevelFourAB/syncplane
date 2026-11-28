@@ -155,7 +155,7 @@ interface RemoveWorkspaceResult {
 }
 ```
 
-A `WorkspaceClient` binds reads, `mutate`, `db`, `blobs`, `transact`, `text`, `hold`, `undoScope`, `pendingCount`, `setSubscriptions`, and `status()` to one workspace.
+A `WorkspaceClient` binds reads, `mutate`, `db`, `blobs`, `transact`, `text`, `hold`, `undoScope`, `pendingCount`, `setSubscriptions`, `onEntitiesChange`, and `status()` to one workspace.
 Cross-workspace reads (`scanAll`, `queryAll`, `watchQueryAll`) remain on the root client and label each row with its `workspaceId`.
 
 When `purge` is `true` in `removeWorkspace`, the client deletes the workspace's local rows, overlay, cursors, mutation queue, queued blob uploads and cached blobs.
@@ -930,6 +930,37 @@ interface RowSplice<T> {
 
 A delta of kind `reset` indicates that the consumer must replace the full array.
 `reset` occurs on initial delivery, window adjustments, entity rescans, and updates to queries with an `offset` or `limit`.
+
+### Following writes to entities: onEntitiesChange
+
+`onEntitiesChange` reports which rows each commit writes in a set of entities, without a query or a read:
+
+```ts
+type ChangedKeys = ReadonlySet<string> | 'unknown';
+
+interface EntitiesChange {
+	readonly workspaceId: string;
+	readonly entities: readonly string[]; // listed entities the commit wrote, in listed order
+	keys(entity: string | DescMessage): ChangedKeys | undefined;
+}
+
+client.onEntitiesChange(workspaceId, entities, (change) => {}): () => void;
+client.ws(workspaceId).onEntitiesChange(entities, (change) => {}): () => void;
+
+const off = client.ws('main').onEntitiesChange([ Block ], (change) => {
+	const keys = change.keys(Block);
+	if (keys === 'unknown' || keys?.has(openBlockId)) refresh();
+});
+```
+
+- `entities` names each entity by its entity name or its schema. A schema that the client does not register throws. A name that no entity has is never reported.
+- The callback runs once for each commit to the local store that writes one or more rows of the listed entities in the workspace. This includes local writes, transactions, undo and redo, the ack or rollback of a queued write, pulls and bootstraps from the server, and a `removeWorkspace` with `purge`. It also includes these commits when another tab or client that shares the store makes them.
+- `change` holds only the listed entities that the commit wrote. `keys()` returns `undefined` for an entity that the commit did not write or that the listener does not name.
+- `keys()` returns `'unknown'` when the commit replaces or removes rows without a list of them: a bootstrap, a change of the subscriptions that drops the entity, a purge, or a reset of the local store. It also returns `'unknown'` for each listed entity when the tab missed the commits of other tabs, and for the commits of a tab of an older build. Read the entity again when the keys are `'unknown'`. A bootstrap can report an entity more than once while its rows arrive.
+- It reports writes, not changes of value. A write that stores the value a row already has, or an ack that leaves the merged row as it was, can report the row.
+- The callback runs after the commit is in the store, so a read from the callback sees the commit. Its order relative to watcher callbacks is not set.
+- `change` and its key sets are read-only.
+- The returned function unsubscribes. A second call does nothing.
 
 ## References and hydration
 
@@ -2299,6 +2330,7 @@ render their empty snapshot, since the data lives in the browser's store.
 - [Naming rules](naming.md): `validateEntityName`, `validateKeyField`, `validateRowKey`, `MAX_ENTITY_NAME_LENGTH`, `MAX_ROW_KEY_BYTES`.
 - [Storage names](#storage-names): `storageNames`, `DEFAULT_STORAGE_PREFIX`, `StorageNames`.
 - Subscription builder: `subscription`, `SubscriptionSpec`.
+- [Entity listeners](#following-writes-to-entities-onentitieschange): `EntitiesChange`, `ChangedKeys`.
 - [Observability](telemetry.md#the-typescript-client): `SyncEvent`, `PushEvent`, `PullEvent`, `BootstrapEvent`, `RebaseEvent`, `PokeEvent`, `StreamEvent`, `LeadershipEvent`, `ResequenceEvent`, `QueryEvent`, `SyncEventHandler`, `SyncEventOutcome`, `QueryDeclineReason`.
 - [Server reads](#query-options): `ServerQueryError`, `ServerQueryOptions`, `ServerReadOptions`, `QueryOptions`, `QuerySource`, `ReadSource`.
 - [Rooms](#rooms-presence-and-broadcast): `jsonCodec`, `RoomSendError`, `Room`, `Peer`, `RoomCodec`, `RoomError`, `RoomMessage`, `RoomOptions`, `RoomStatus`.
