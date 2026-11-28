@@ -144,6 +144,18 @@ Before you start, make sure that you have:
 
    Pending writes stay in the store and go to the origin after the next `Start`.
 
+## Hold a connection only for the workspaces in use
+
+Pause a workspace when the user leaves it, and resume it when they open it again:
+
+```go
+err := link.Pause(ctx, workspaceID)   // when the user leaves the workspace
+err = link.Resume(ctx, workspaceID)   // when the user opens it again
+err = link.WaitCaughtUp(ctx, workspaceID)
+```
+
+A paused workspace keeps its rows and its queued writes on disk, and stays paused after a restart. Local writes to it still commit and go to the origin after `Resume`. `Resume` pulls only the changes made since the pause, not a full snapshot. Do not use `RemoveWorkspace` for this: it deletes the queued writes, and the next `AddWorkspace` downloads a full snapshot.
+
 ## Wipe the data on sign-out
 
 Push what is pending, then remove the workspace and its rows:

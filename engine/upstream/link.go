@@ -49,6 +49,10 @@ var (
 	// SkewBlock holds. The write did not commit locally and did not reach the
 	// origin.
 	ErrSchemaSkew = errors.New("upstream: schema revision differs from the origin's; forwarding is blocked")
+	// ErrPaused is returned by Flush, Await, WaitCaughtUp and Receipt.Wait
+	// for a paused workspace, and by a write-through write to one. The
+	// write-through write did not commit locally.
+	ErrPaused = errors.New("upstream: workspace paused")
 )
 
 // Link keeps the bound entities of a local engine converged with an origin
@@ -394,9 +398,9 @@ func (l *Link) ClientID() string {
 // AddWorkspace links a workspace and starts syncing it in the background,
 // with the given subscriptions; none means every row of every bound entity.
 // The link persists the workspace and its subscriptions, so a later Start
-// resumes it. Adding a linked workspace sets its subscriptions; adding a
-// revoked one asks the origin again. WaitCaughtUp waits for the first
-// snapshot.
+// resumes it. Adding a linked workspace sets its subscriptions, and a paused
+// one stays paused; adding a revoked one asks the origin again, and resumes
+// it when it was paused too. WaitCaughtUp waits for the first snapshot.
 //
 // The origin decides what the workspace holds: when its first snapshot
 // arrives, every local row of a bound entity that the snapshot does not carry
@@ -473,7 +477,7 @@ func (l *Link) AddWorkspaceWith(ctx context.Context, workspaceID string, opts Ad
 		} else if meta, err = st.sync(); err != nil {
 			return err
 		}
-		q.revoked = false
+		q.revoked, q.paused = false, false
 		meta.subs = subs
 		if err := st.putQueue(q); err != nil {
 			return err
@@ -548,9 +552,97 @@ func (l *Link) SetSubscriptions(ctx context.Context, workspaceID string, subs ..
 	return nil
 }
 
+// Pause stops syncing a linked workspace and keeps everything else: its local
+// rows, cursor, subscriptions and queued writes stay, and local writes to it
+// still commit and queue. The workspace leaves the stream to the origin, and
+// the link cancels its call in progress to the origin, if any, and makes no
+// new one until Resume. Pause does not wait for the cancelled call to end. The
+// status reports StatePaused. The link stores the pause, so a later Start
+// keeps the workspace paused and opens no stream for it. Pause may be called
+// from a callback.
+//
+// While the workspace is paused, Flush, WaitCaughtUp, Await and Receipt.Wait
+// for a write the origin has not decided return ErrPaused, and so does a
+// write-through write, which commits nothing.
+//
+// Pausing a paused workspace does nothing. It returns ErrNotStarted before
+// Start, ErrClosed after Close, ErrNotLinked for a workspace the link does not
+// sync, ErrRevoked for one the origin revoked, and the status's LastError for
+// a StateFailed one.
+func (l *Link) Pause(ctx context.Context, workspaceID string) error {
+	return l.setPaused(ctx, workspaceID, true)
+}
+
+// Resume syncs a paused workspace again: the link pulls the origin's changes
+// after the stored cursor, puts the workspace back on the stream, and pushes
+// the queued writes. A workspace whose snapshot a Pause interrupted finishes
+// that snapshot. Resume returns before the link reaches the origin;
+// WaitCaughtUp and Flush wait for it.
+//
+// Resuming a workspace that is not paused does nothing. It returns the errors
+// Pause returns, except ErrRevoked and the LastError of a StateFailed
+// workspace: such a workspace is never paused.
+func (l *Link) Resume(ctx context.Context, workspaceID string) error {
+	return l.setPaused(ctx, workspaceID, false)
+}
+
+func (l *Link) setPaused(ctx context.Context, workspaceID string, paused bool) error {
+	b, err := l.running()
+	if err != nil {
+		return err
+	}
+	w := l.workspace(workspaceID)
+	if w == nil {
+		return ErrNotLinked
+	}
+	if paused {
+		switch st := w.snapshot(); st.State {
+		case StateFailed:
+			return st.LastError
+		case StateRevoked:
+			return ErrRevoked
+		}
+	}
+	// The stored flag and the runtime change together under w.mu, so that
+	// a Pause and a Resume that race leave both the same.
+	w.mu.Lock()
+	if w.paused == paused {
+		w.mu.Unlock()
+		return nil
+	}
+	err = b.srv.Replicate(ctx, workspaceID, func(rtx *server.ReplicaTx) error {
+		st := writeState(rtx.Tx())
+		q, found, err := st.queue()
+		switch {
+		case err != nil:
+			return err
+		case !found || !q.linked:
+			return ErrNotLinked
+		}
+		q.paused = paused
+		return st.putQueue(q)
+	})
+	if err != nil {
+		w.mu.Unlock()
+		if paused {
+			return fmt.Errorf("upstream: pause workspace %q: %w", workspaceID, err)
+		}
+		return fmt.Errorf("upstream: resume workspace %q: %w", workspaceID, err)
+	}
+	cur, changed := w.setPausedLocked(paused)
+	w.mu.Unlock()
+	// Reported outside w.mu, so a status callback may call back into the
+	// link.
+	w.report(cur, changed)
+	l.kickStreams()
+	w.kick()
+	return nil
+}
+
 // RemoveWorkspace stops syncing a workspace and deletes the link's state for
 // it, its pending writes included: writes the origin has not received are
-// lost, so call Flush first to keep them. Local writes to the workspace's
+// lost, so call Flush first to keep them. To stop syncing a workspace and keep
+// its state, call Pause. Local writes to the workspace's
 // bound entities are refused afterwards. Removing a workspace that is not
 // linked does nothing, whatever opts says.
 //

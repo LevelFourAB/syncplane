@@ -69,6 +69,8 @@ type queueMeta struct {
 	// epoch counts renumberings, so a reader of the queue can tell that ids
 	// it read before may have moved.
 	epoch uint64
+	// paused records a workspace that Link.Pause took off the origin.
+	paused bool
 }
 
 // syncMeta is the pull side of a workspace's link state.
@@ -325,6 +327,7 @@ func (m *queueMeta) encode() []byte {
 	}
 	e.bool(8, m.purgeRows)
 	e.uint(9, m.epoch)
+	e.bool(10, m.paused)
 	return e.b
 }
 
@@ -354,6 +357,8 @@ func decodeQueueMeta(b []byte) (queueMeta, error) {
 			m.purgeRows = v != 0
 		case 9:
 			m.epoch = v
+		case 10:
+			m.paused = v != 0
 		}
 		return nil
 	})

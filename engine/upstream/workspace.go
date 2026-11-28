@@ -84,6 +84,12 @@ type workspace struct {
 	// subGen counts subscription changes. A stream or a pull reports the
 	// workspace caught up only for the subscriptions it was opened with.
 	subGen uint64
+	// paused keeps the workspace off the stream and the worker idle (see
+	// Link.Pause). The worker's rounds run under runCtx, which a pause
+	// cancels; nil before the first round after a start or a resume.
+	paused    bool
+	runCtx    context.Context
+	runCancel context.CancelFunc
 
 	// vmu guards the view below.
 	vmu sync.Mutex
@@ -148,6 +154,7 @@ func (l *Link) newWorkspace(id string, meta syncMeta, q queueMeta) *workspace {
 		w.clientID = l.clientID
 	}
 	w.st.revoked = q.revoked
+	w.paused, w.st.paused = q.paused, q.paused
 	w.st.originSeq = meta.originSeq
 	w.st.revision = meta.schemaRevision
 	w.last = w.statusLocked()
@@ -199,17 +206,21 @@ func (w *workspace) run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		err := w.step(ctx)
-		switch {
-		case err == nil:
-			bo.reset()
-			w.update(func(s *status) { s.offline, s.noAccess, s.lastErr = false, false, nil })
+		sctx, ok := w.beginStep(ctx)
+		if !ok {
+			// Paused: local writes still wake the worker, which keeps the
+			// pending view current, and Resume wakes it to sync again.
 			select {
 			case <-ctx.Done():
 				return
 			case <-w.wake:
+				_ = w.refresh(ctx)
 			}
 			continue
+		}
+		err := w.step(sctx)
+		paused := w.endStep()
+		switch {
 		case ctx.Err() != nil:
 			return
 		case errors.Is(err, ErrNotLinked):
@@ -219,6 +230,20 @@ func (w *workspace) run(ctx context.Context) {
 			w.revoke(ctx)
 			<-ctx.Done()
 			return
+		case paused:
+			// The round was cut short or ran to its end; either way the
+			// failure, if any, says nothing about the origin.
+			bo.reset()
+			continue
+		case err == nil:
+			bo.reset()
+			w.update(func(s *status) { s.offline, s.noAccess, s.lastErr = false, false, nil })
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.wake:
+			}
+			continue
 		case errors.Is(err, errReset):
 			// The worker bootstraps on its next step.
 			continue
@@ -232,6 +257,57 @@ func (w *workspace) run(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// beginStep returns the context of the worker's next round, a child of ctx,
+// and false while the workspace is paused.
+func (w *workspace) beginStep(ctx context.Context) (context.Context, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.paused {
+		return nil, false
+	}
+	if w.runCtx == nil {
+		w.runCtx, w.runCancel = context.WithCancel(ctx)
+	}
+	return w.runCtx, true
+}
+
+// endStep reports whether the workspace was paused during the round
+// beginStep began.
+func (w *workspace) endStep() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.paused
+}
+
+// setPausedLocked pauses or resumes the runtime. Pausing takes the workspace
+// off the stream and cuts short the worker's round in progress. The caller
+// holds w.mu, then reports the returned status, and kicks the stream manager
+// and the worker: a resumed worker catches up from the stored cursor and
+// pushes the queue.
+func (w *workspace) setPausedLocked(paused bool) (Status, bool) {
+	w.paused = paused
+	w.ready = false
+	if w.runCancel != nil {
+		w.runCancel()
+	}
+	w.runCtx, w.runCancel = nil, nil
+	return w.change(func(s *status) {
+		s.paused, s.live = paused, false
+		if !paused {
+			// A failure from before the pause says nothing about the origin
+			// now.
+			s.offline, s.noAccess, s.lastErr = false, false, nil
+		}
+	})
+}
+
+// isPaused reports whether the workspace is paused.
+func (w *workspace) isPaused() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.paused
 }
 
 // gone stops a workspace whose link state was deleted with the workspace:
@@ -258,6 +334,9 @@ func (w *workspace) backoff(ctx context.Context, d time.Duration) bool {
 			return true
 		case <-w.wake:
 			_ = w.refresh(ctx)
+			if w.isPaused() {
+				return true
+			}
 		}
 	}
 }
@@ -289,7 +368,9 @@ func (w *workspace) step(ctx context.Context) error {
 			return err
 		}
 		w.mu.Lock()
-		w.ready = true
+		// A Pause that came after the catch-up finished keeps the workspace
+		// off the stream.
+		w.ready = !w.paused
 		w.mu.Unlock()
 		w.l.kickStreams()
 	}
@@ -329,7 +410,7 @@ func (w *workspace) unready(boot, reset bool) {
 func (w *workspace) isReady() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.ready && !w.needBoot
+	return w.ready && !w.needBoot && !w.paused
 }
 
 // classify maps an error from a call to the origin onto the worker's
@@ -820,7 +901,7 @@ func (w *workspace) caughtUp(gen uint64) {
 	// the generation and clears live under it: a catch-up of a replaced
 	// generation that checked first cannot mark the new one live after.
 	w.mu.Lock()
-	if w.subGen != gen {
+	if w.subGen != gen || w.paused {
 		w.mu.Unlock()
 		return
 	}
@@ -840,6 +921,8 @@ func (w *workspace) waitCaughtUp(ctx context.Context, gen uint64) error {
 			return false, w.st.failErr
 		case w.st.revoked:
 			return false, ErrRevoked
+		case w.st.paused:
+			return false, ErrPaused
 		}
 		// live, not StateLive: a failed push after the catch-up reports
 		// StateOffline, and the rows are still those of the catch-up.

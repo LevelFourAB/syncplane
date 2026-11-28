@@ -66,6 +66,8 @@ type partition struct {
 	bootstraps atomic.Int64
 	// blockReads fails Pull and Subscribe requests only.
 	blockReads atomic.Bool
+	// reads counts Pull and Subscribe requests.
+	reads atomic.Int64
 }
 
 func newPartition() *partition {
@@ -76,8 +78,11 @@ func (p *partition) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p.down.Load() {
 		return nil, errors.New("partitioned")
 	}
-	if base := filepath.Base(req.URL.Path); (base == "Pull" || base == "Subscribe") && p.blockReads.Load() {
-		return nil, errors.New("reads blocked")
+	if base := filepath.Base(req.URL.Path); base == "Pull" || base == "Subscribe" {
+		if p.blockReads.Load() {
+			return nil, errors.New("reads blocked")
+		}
+		p.reads.Add(1)
 	}
 	if filepath.Base(req.URL.Path) == "Push" {
 		if p.blockPush.Load() {

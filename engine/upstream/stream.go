@@ -160,7 +160,7 @@ func (l *Link) stream(ctx context.Context, clientID string, wss []*workspace) er
 	gens := map[string]uint64{}
 	for _, w := range wss {
 		w.mu.Lock()
-		meta, ready, gen := w.meta, w.ready && !w.needBoot, w.subGen
+		meta, ready, gen := w.meta, w.ready && !w.needBoot && !w.paused, w.subGen
 		w.mu.Unlock()
 		gens[w.id] = gen
 		if !ready {

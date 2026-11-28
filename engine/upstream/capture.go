@@ -132,6 +132,9 @@ func (l *Link) capture(ctx context.Context, cw *server.CapturedWrite) error {
 		if w == nil {
 			return fmt.Errorf("upstream: workspace %q is not running; write-through needs a started link", cw.Workspace)
 		}
+		if q.paused {
+			return ErrPaused
+		}
 		if w.blocked() {
 			return ErrSchemaSkew
 		}

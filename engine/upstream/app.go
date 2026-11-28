@@ -61,8 +61,9 @@ type Receipt struct {
 // Wait blocks until the origin has decided the write. It returns nil when the
 // origin applied it or when nothing was forwarded, and a *RejectedError when
 // the origin rejected it. Before a verdict it returns ErrRevoked once the
-// origin revoked the workspace, ErrNotLinked when the link does not sync the
-// workspace (any more), ErrClosed when the link closed, ErrUnknownWrite when
+// origin revoked the workspace, ErrPaused while the workspace is paused,
+// ErrNotLinked when the link does not sync the workspace (any more),
+// ErrClosed when the link closed, ErrUnknownWrite when
 // the link holds no record of the write (one decided before the process
 // started, or long enough ago to be forgotten), and ctx's error when ctx ends.
 func (r Receipt) Wait(ctx context.Context) error {
@@ -259,9 +260,10 @@ func (w *Workspace) Watch(ctx context.Context, from *server.Cursor) iter.Seq2[Ch
 // workspace is caught up with the origin. It may be called from a callback.
 // It returns ErrNotLinked for a workspace the link does not sync, the
 // status's LastError for a StateFailed one (ErrNotLinked when its link state
-// was deleted), ErrRevoked once the origin revoked it, and ctx's error when
-// ctx ends first. While SkewBlock holds local writes, Flush waits for the
-// block to lift.
+// was deleted), ErrRevoked once the origin revoked it, ErrPaused at once for
+// a paused workspace or when the workspace is paused while Flush waits, and
+// ctx's error when ctx ends first. While SkewBlock holds local writes, Flush
+// waits for the block to lift.
 func (l *Link) Flush(ctx context.Context, workspaceID string) error {
 	w := l.workspace(workspaceID)
 	if w == nil {
@@ -279,6 +281,8 @@ func (l *Link) Flush(ctx context.Context, workspaceID string) error {
 			return false, w.st.failErr
 		case StateRevoked:
 			return false, ErrRevoked
+		case StatePaused:
+			return false, ErrPaused
 		case StateLive:
 			return len(w.pend) == 0 && w.allReported(), nil
 		}
@@ -300,7 +304,8 @@ func (l *Link) Flush(ctx context.Context, workspaceID string) error {
 // It returns ErrNotStarted before Start, ErrClosed after Close or when the
 // link closes while it waits, ErrNotLinked for a workspace the link does not
 // sync or one removed while it waits, ErrRevoked once the origin revoked the
-// workspace, the status's LastError for a StateFailed workspace (ErrNotLinked
+// workspace, ErrPaused for a paused workspace or one paused while it waits,
+// the status's LastError for a StateFailed workspace (ErrNotLinked
 // when its link state was deleted), and ctx's error when ctx ends first.
 func (l *Link) WaitCaughtUp(ctx context.Context, workspaceID string) error {
 	if _, err := l.running(); err != nil {
@@ -324,9 +329,9 @@ func (l *Link) WaitCaughtUp(ctx context.Context, workspaceID string) error {
 // sequence seq. It returns nil when the origin applied it, and a
 // *RejectedError when the origin rejected it. Before a verdict it returns
 // ErrUnknownWrite when the link holds no record of a forwarded write at seq,
-// ErrRevoked once the origin revoked the workspace, ErrNotLinked when the
-// link does not sync the workspace (any more), ErrClosed when the link
-// closed, and ctx's error when ctx ends.
+// ErrRevoked once the origin revoked the workspace, ErrPaused while the
+// workspace is paused, ErrNotLinked when the link does not sync the workspace
+// (any more), ErrClosed when the link closed, and ctx's error when ctx ends.
 func (l *Link) Await(ctx context.Context, workspaceID string, seq uint64) error {
 	w := l.workspace(workspaceID)
 	if w == nil {
@@ -356,7 +361,7 @@ func (w *workspace) await(ctx context.Context, lookup func() (uint64, bool)) err
 			_, known = w.pend[ref]
 			known = known || decided
 		}
-		revoked, failed := w.st.revoked, w.st.failed
+		revoked, failed, paused := w.st.revoked, w.st.failed, w.st.paused
 		ch := w.changed
 		w.vmu.Unlock()
 		switch {
@@ -366,6 +371,8 @@ func (w *workspace) await(ctx context.Context, lookup func() (uint64, bool)) err
 			return ErrRevoked
 		case failed:
 			return ErrNotLinked
+		case paused && known:
+			return ErrPaused
 		case !known && !refreshed:
 			if err := w.refresh(ctx); err != nil {
 				return err

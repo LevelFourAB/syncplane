@@ -29,6 +29,10 @@ const (
 	// not load, or it was deleted from the local store. Status.LastError says
 	// why.
 	StateFailed
+	// StatePaused is a workspace that Link.Pause took off the origin. The link
+	// keeps its rows, cursor, subscriptions and queued writes, and queues new
+	// local writes, until Link.Resume.
+	StatePaused
 )
 
 func (s State) String() string {
@@ -47,6 +51,8 @@ func (s State) String() string {
 		return "revoked"
 	case StateFailed:
 		return "failed"
+	case StatePaused:
+		return "paused"
 	}
 	return fmt.Sprintf("State(%d)", int(s))
 }
@@ -169,6 +175,7 @@ type status struct {
 	noAccess      bool
 	revoked       bool
 	failed        bool
+	paused        bool
 	// failErr is why the workspace failed. It is kept apart from lastErr
 	// because other goroutines still report into lastErr after the failure,
 	// and a failure is terminal.
@@ -176,8 +183,8 @@ type status struct {
 	originSeq uint64
 	// originHead is the origin's head as of the last page, 0 when unknown.
 	originHead uint64
-	revision  string
-	lastErr   error
+	revision   string
+	lastErr    error
 	// skew is the pair of revisions Config.OnSchemaSkew decided last and its
 	// answer, nil when the revisions agree. It stays until the worker decides
 	// again, so a block holds while a new pair waits for its answer.
@@ -195,6 +202,8 @@ func (s *status) state() State {
 		return StateFailed
 	case s.revoked:
 		return StateRevoked
+	case s.paused:
+		return StatePaused
 	case s.noAccess:
 		return StateNoAccess
 	case s.offline:
