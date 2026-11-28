@@ -87,7 +87,44 @@ Before you configure partial sync, ensure that you have:
    hold.release();
    ```
 
-   The row arrives on the next sync cycle. The row remains until you release the last hold on it, plus `holdGraceMs` (default 30 seconds). In React, `useRow(key, { hold: true })` and `useText(key, field, { hold: true })` hold the row for the lifetime of the component. See [Holds](../reference/typescript-client.md#holds-one-row-in-scope-on-demand).
+   The row arrives on the next sync cycle. The row remains until you release the last hold on it, plus `holdGraceMs` (default 30 seconds). In React, `useRow(key, { hold: true })` and `useText(key, field, { hold: true })` hold the row for the lifetime of the component. See [Holds](../reference/typescript-client.md#holds-rows-in-scope-on-demand).
+
+5. Bring every row that matches a predicate into scope on demand.
+   To open a view of many rows, such as every block of one page, hold a predicate. The predicate takes the same callback as a query `where`:
+
+   ```ts
+   const hold = client.db.block.hold((b) => b.page.id.eq(pageId), {
+   	timeoutMs: 5000,
+   });
+   const reason = await hold.ready;
+   const blocks = await client.db.block.query({
+   	where: (b) => b.page.id.eq(pageId),
+   });
+   if (reason !== 'synced') {
+   	// 'offline' or 'timeout': `blocks` is what this device had. Show it, and mark it as possibly old.
+   }
+   // ... when the view closes:
+   hold.release();
+   ```
+
+   Two views that hold the same predicate share one entry, and the predicate stays in scope until both release it, plus `holdGraceMs`. After `'synced'`, the query reports `coverage.complete === true`. All held predicates of one entity go to the server as one subscription. The client keeps at most `maxHeldPredicates` (default 100) distinct predicates per entity, and `hold()` throws past that number.
+
+   `ready` resolves at once with `'offline'` when the last attempt to reach the server failed. Before `start()` it waits for the first sync cycle. Pass `timeoutMs` to stop the wait in other cases, for example while the first cycle is slow.
+
+6. Keep recent views available offline.
+   Holds do not persist across a reload. To keep the last views of a user, for example the last 10 pages, keep the list in your own storage and take the holds again before `start()`:
+
+   ```ts
+   const recent: string[] = JSON.parse(
+   	localStorage.getItem('recent-pages') ?? '[]',
+   );
+   const holds = recent.map((pageId) =>
+   	client.db.block.hold((b) => b.page.id.eq(pageId))
+   );
+   await client.start();
+   ```
+
+   Holds taken before `start()` go out with the first sync cycle, so the scope of that cycle includes those pages. The server keeps their rows in scope and does not drop them from the local store. A hold taken after the first cycle comes too late: that cycle drops the rows, and the next one downloads them again. When the user opens a page, add it to the list and hold it. When the list grows past its limit, release the oldest hold and remove it from the list.
 
 ## Confirming the result
 

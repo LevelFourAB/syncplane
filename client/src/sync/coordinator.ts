@@ -872,6 +872,14 @@ export class Coordinator {
 		return state.scopeGen;
 	}
 
+	/**
+	 * The generation of a workspace's current subscription set (see
+	 * setSubscriptions); 0 for a workspace this coordinator does not hold.
+	 */
+	scopeGeneration(workspaceId: string): number {
+		return this.workspaces.get(workspaceId)?.scopeGen ?? 0;
+	}
+
 	/** Begins syncing a workspace that was not in the initial set. */
 	addWorkspace(workspaceId: string, subs: Subscription[]): void {
 		if (this.workspaces.has(workspaceId)) {

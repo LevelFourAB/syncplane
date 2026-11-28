@@ -11,7 +11,10 @@ import { eventually, freshWorkspace, newClient } from './helpers.js';
 // handles, server writes and deletes — and leaves when the last hold does.
 describe('holds', () => {
 	/** Writes one widget per id, then pushes them. */
-	async function seed(ws: string, widgets: Record<string, { count?: number; body?: string }>) {
+	async function seed(
+		ws: string,
+		widgets: Record<string, { count?: number; body?: string; label?: string }>,
+	) {
 		const writer = newClient(ws);
 		await writer.start();
 		for (const [ id, fields ] of Object.entries(widgets)) {
@@ -129,6 +132,73 @@ describe('holds', () => {
 		expect((await reader.get(WidgetSchema, 'a'))?.count).toBe(1);
 		second.release();
 		await eventually(async () => (await reader.get(WidgetSchema, 'a')) === undefined);
+		await reader.close();
+	});
+
+	it('brings exactly the rows held predicates match, through one merged subscription', async () => {
+		const ws = freshWorkspace();
+		await seed(ws, {
+			a: { label: 'x', count: 1 },
+			b: { label: 'x', count: 2 },
+			c: { label: 'y', count: 3 },
+			d: { label: 'z', count: 4 },
+		});
+
+		const reader = todoReader(ws);
+		await reader.start();
+		await reader.syncNow();
+		const x = reader.hold(WidgetSchema, (w) => w.label.eq('x'));
+		const y = reader.hold(WidgetSchema, (w) => w.label.eq('y'));
+		expect(await x.ready).toBe('synced');
+		expect(await y.ready).toBe('synced');
+		const keys = async () => (await reader.scan(WidgetSchema)).map((r) => r.key).sort();
+		expect(await keys()).toEqual([ 'a', 'b', 'c' ]);
+		expect(reader.coverageOf(WidgetSchema, (w) => w.label.eq('x')).complete).toBe(true);
+		expect(reader.coverageOf(WidgetSchema, (w) => w.label.eq('z')).complete).toBe(false);
+
+		// A row that starts to match arrives; one that stops matching drops.
+		const writer = newClient(ws);
+		await writer.start();
+		await writer.syncNow();
+		await writer.mutate.patch(WidgetSchema, 'd', { label: 'x' });
+		await writer.mutate.patch(WidgetSchema, 'b', { label: 'z' });
+		await writer.syncNow();
+		await reader.syncNow();
+		expect(await keys()).toEqual([ 'a', 'c', 'd' ]);
+		await writer.close();
+
+		y.release();
+		await eventually(async () => (await keys()).join() === 'a,d');
+		x.release();
+		await eventually(async () => (await keys()).length === 0);
+		await reader.close();
+	});
+
+	it('includes a predicate hold taken before start() in the first snapshot', async () => {
+		const ws = freshWorkspace();
+		await seed(ws, { a: { label: 'x' }, b: { label: 'y' } });
+
+		const reader = todoReader(ws);
+		const hold = reader.hold(WidgetSchema, (w) => w.label.eq('x'));
+		await reader.start();
+		expect(await hold.ready).toBe('synced');
+		expect((await reader.scan(WidgetSchema)).map((r) => r.key)).toEqual([ 'a' ]);
+		hold.release();
+		await reader.close();
+	});
+
+	it('resolves ready at once for a second hold of a row already synced', async () => {
+		const ws = freshWorkspace();
+		await seed(ws, { a: { count: 1 } });
+
+		const reader = todoReader(ws);
+		await reader.start();
+		const first = reader.hold(WidgetSchema, 'a');
+		await first.ready;
+		const second = reader.hold(WidgetSchema, 'a', { timeoutMs: 5000 });
+		expect(await second.ready).toBe('synced');
+		first.release();
+		second.release();
 		await reader.close();
 	});
 

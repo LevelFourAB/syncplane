@@ -260,7 +260,7 @@ function DocumentEditor({ id }: { id: string }) {
 }
 ```
 
-The row arrives on the next sync cycle. `useText` opens its handle once the row has synced, and both hooks release the hold on unmount. See [Holds](../reference/typescript-client.md#holds-one-row-in-scope-on-demand).
+The row arrives on the next sync cycle. `useText` opens its handle once the row has synced, and both hooks release the hold on unmount. See [Holds](../reference/typescript-client.md#holds-rows-in-scope-on-demand).
 
 ## Compare-and-swap from a row hook
 

@@ -159,7 +159,7 @@ describe('holds', () => {
 		const client = newClient();
 		const hold = client.db.widget.hold('a');
 		hold.release();
-		await expect(hold.ready).resolves.toBeUndefined();
+		await expect(hold.ready).resolves.toBe('released');
 		await client.close();
 	});
 
@@ -167,7 +167,7 @@ describe('holds', () => {
 		const client = newClient();
 		const hold = client.db.widget.hold('a');
 		await client.close();
-		await expect(hold.ready).resolves.toBeUndefined();
+		await expect(hold.ready).resolves.toBe('closed');
 	});
 
 	it('refuses a malformed key and a closed client', async () => {

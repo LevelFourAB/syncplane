@@ -74,9 +74,10 @@ The `SyncClientOptions<E extends readonly DescMessage[]>` interface accepts the 
 | `maxFieldMaskPaths`       | `number`                                       | Optional | `64`                                    | Maximum field-mask paths per `PATCH`. Over it, the largest changed collections are named whole; a write that still does not fit rejects. Queue compaction stays under it. |
 | `maxWorkspacesPerRequest` | `number`                                       | Optional | `64`                                    | Maximum workspaces named in a single request. Extra workspaces sync by polling.                                                                                           |
 | `maxSubscriptionKeys`     | `number`                                       | Optional | `1000`                                  | Server `MaxSubscriptionKeys`. A `keys` subscription with more distinct keys throws, and so does a `hold()` that would take one entity's held rows past it.                |
+| `maxHeldPredicates`       | `number`                                       | Optional | `100`                                   | Maximum distinct predicates that `hold()` keeps for one entity in one workspace. A `hold()` that would go past it throws. See [Holds](#holds-rows-in-scope-on-demand).    |
 | `maxValueBytes`           | `number`                                       | Optional | `1048576` (1 MiB)                       | Server `MaxValueBytes`. A text edit that needs a whole document over it is reported as `conflict`. Queue compaction stays under it.                                       |
 | `subscriptions`           | `SubscriptionSpec[]`                           | Optional | `[]`                                    | Partial synchronization scope. Empty or absent values perform full synchronization.                                                                                       |
-| `holdGraceMs`             | `number`                                       | Optional | `30000`                                 | Milliseconds a row stays in scope after its last hold is released. `0` drops it on the next sync cycle. See [Holds](#holds-one-row-in-scope-on-demand).                   |
+| `holdGraceMs`             | `number`                                       | Optional | `30000`                                 | Milliseconds a row or predicate stays in scope after its last hold is released. `0` drops it on the next sync cycle. See [Holds](#holds-rows-in-scope-on-demand).         |
 | `bootstrapPriority`       | `readonly DescMessage[]`                       | Optional | None                                    | Priority order for entities delivered during the first snapshot.                                                                                                          |
 | `schemaRevision`          | `string`                                       | Optional | None                                    | Opaque token matched against the server schema for skew negotiation.                                                                                                      |
 | `onSchemaSkew`            | `(info: {client, server}) => SchemaSkewAction` | Optional | `'warn'` when `schemaRevision` is set   | Handler returning `'ignore'`, `'warn'`, `'block'`, or `'resync'`.                                                                                                         |
@@ -113,7 +114,8 @@ client.onStatusChange(cb): () => void                // subscribe; returns unsub
 client.onMutationRejected(cb): () => void            // multi-listener callback for rejections
 client.onSyncEvent(cb): () => void                   // multi-listener callback for sync events
 client.setSubscriptions(specs: SubscriptionSpec[]): Promise<void>  // swap partial sync scope at runtime
-client.hold(schema, key): HoldHandle                     // keep one row in scope on demand
+client.hold(schema, key, opts?): HoldHandle              // keep one row in scope on demand
+client.hold(schema, where, opts?): HoldHandle            // keep every matching row in scope on demand
 ```
 
 `client.close()` tears down client resources and is idempotent.
@@ -1319,7 +1321,7 @@ Before that, a read can show the old scope.
 - While the server denies the workspace, the promise waits for access.
 - The promise resolves early when the workspace is removed or the client closes. It never rejects.
 
-### Holds: one row in scope on demand
+### Holds: rows in scope on demand
 
 `hold(key)` brings one row into scope without changing the declared subscriptions.
 It is the way to open a row found by `queryServer`, or by a link, for editing:
@@ -1333,21 +1335,62 @@ await text.close();
 hold.release();
 ```
 
+`hold(where)` brings every row that matches a predicate into scope.
+`where` takes the same callback as a query `where`:
+
+```ts
+const hold = client.hold(Block, (b) => b.page.id.eq(pageId)); // or client.db.block.hold(...)
+if ((await hold.ready) === 'synced') {
+	// Every block of the page is local, and a query for them reports complete coverage.
+}
+hold.release();
+```
+
 ```ts
 interface HoldHandle {
-	readonly ready: Promise<void>;
+	readonly ready: Promise<HoldReadyReason>;
 	release(): void;
+}
+
+type HoldReadyReason = 'synced' | 'offline' | 'timeout' | 'released' | 'closed';
+
+interface HoldOptions {
+	timeoutMs?: number; // ready resolves with 'timeout' after this many milliseconds
 }
 ```
 
 A held row syncs like a row named by a key-set subscription.
 It arrives on the next sync cycle, follows server writes, feeds watchers and text handles, and leaves as a tombstone if it is deleted on the server.
-`ready` resolves once a sync cycle has pulled with the row in scope.
-It resolves early when the hold is released or the client closes, and never rejects.
-A row the server does not hold, or that the caller may not read, stays absent after `ready`.
+The rows of a held predicate sync like the rows of a predicate subscription: a row that starts to match arrives, and a row that stops matching leaves.
 
-The row stays in scope until the last hold on it is released, plus `holdGraceMs`.
-Holds on one row count: two holds need two releases.
+`ready` never rejects. It resolves with the reason it stopped waiting:
+
+| Reason       | When                                                             | Local rows                                       |
+| ------------ | ---------------------------------------------------------------- | ------------------------------------------------ |
+| `'synced'`   | A sync cycle pulled with the hold in scope.                      | The server's rows.                               |
+| `'offline'`  | The client is offline, at the call or later while `ready` waits. | What the store had. The rows arrive when online. |
+| `'timeout'`  | `timeoutMs` passed first. The hold stays in effect.              | What the store had.                              |
+| `'released'` | The hold was released first.                                     | Not defined.                                     |
+| `'closed'`   | The client closed, or the workspace was removed, first.          | Not defined.                                     |
+
+The client is offline when all of these are true:
+
+- `start()` was called.
+- `status().online` is `false`.
+- `status().lastError` is set, that is, the last attempt to reach the server failed.
+
+Before `start()`, and after `start()` until the first sync cycle ends, `status().online` is `false` but the client is not offline.
+A hold taken then waits for the first cycle, and the first cycle carries it.
+A row or predicate that is already in scope, and that a pull served, resolves `ready` with `'synced'` at once.
+
+A row the server does not hold, or that the caller may not read, stays absent after `'synced'`.
+Coverage follows the scope at once, before `ready` resolves.
+Check the reason before you trust a complete coverage report.
+
+A row or predicate stays in scope until the last hold on it is released, plus `holdGraceMs`.
+Holds count: two holds need two releases.
+Two holds share one entry when their predicates compile to the same condition, so two components that hold `(b) => b.page.id.eq(id)` for the same `id` share it.
+`a and b` and `b and a` are different predicates.
 `release()` is idempotent.
 
 Holds do not persist across a reload.
@@ -1358,11 +1401,14 @@ Rules:
 
 - Under full sync a hold changes nothing.
 - For an entity a declared subscription covers whole, a hold adds nothing.
-- Local reads of an entity scoped only by holds report the `predicate` coverage bound, except a query that pins the key to held keys (see [Coverage of a query](#coverage-of-a-query)).
+- Local reads of an entity scoped only by holds report the `predicate` coverage bound, except a query that pins the key to held keys, or that a held predicate contains (see [Coverage of a query](#coverage-of-a-query)).
+- The held predicates of one entity go to the server as one subscription, an `or` of the predicates.
 - Supplying an empty key, or one with a control character, throws an error.
-- Naming a `server_only` entity throws an error.
+- A predicate that uses `matches()` throws an error.
+- Naming a `server_only` entity, or an entity the client does not register, throws an error.
+- A negative or `NaN` `timeoutMs` throws a `RangeError`. A `timeoutMs` above 2147483647 sets no timeout.
 - `hold` is not available inside a transaction.
-- The server bounds the held rows of one entity with `MaxSubscriptionKeys` ([default 1000](server.md)).
+- The server bounds the held rows of one entity with `MaxSubscriptionKeys` ([default 1000](server.md)). The client bounds the held predicates of one entity with `maxHeldPredicates` (default 100).
 
 ### Coverage
 
@@ -2006,7 +2052,7 @@ type RowGroupResult<T> = readonly RowGroup<T>[] & Omit<WatchState, 'hydrating'>;
 
   Pass `{ hold: true }` to keep the row in scope while the component is
   mounted, for a row the declared subscriptions do not cover (see
-  [holds](#holds-one-row-in-scope-on-demand)). The hold is released on unmount
+  [holds](#holds-rows-in-scope-on-demand)). The hold is released on unmount
   and when the key changes.
 
 - **`useRows(keys, opts?)`** — the same subscription, read as a set: one result

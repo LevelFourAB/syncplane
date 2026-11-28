@@ -6,6 +6,7 @@ import {
 	type Message,
 	type MessageInitShape,
 	type MessageShape,
+	toBinary,
 } from '@bufbuild/protobuf';
 import { createClient, type Transport } from '@connectrpc/connect';
 
@@ -91,7 +92,12 @@ import {
 	type Window,
 	WindowSchema,
 } from './gen/syncplane/v1/patch_pb.js';
-import { AggregateOp, type QueryFacet } from './gen/syncplane/v1/query_pb.js';
+import {
+	AggregateOp,
+	type Condition,
+	ConditionSchema,
+	type QueryFacet,
+} from './gen/syncplane/v1/query_pb.js';
 import { MutationStatus, SyncService } from './gen/syncplane/v1/service_pb.js';
 import {
 	accessGeneration,
@@ -619,6 +625,44 @@ function compileKeySet(
 /** The engine's default Limits.MaxSubscriptionKeys. */
 const DEFAULT_MAX_SUBSCRIPTION_KEYS = 1000;
 
+/**
+ * The one subscription the held predicates of an entity publish as: the
+ * predicate itself when there is one, else an `or` of them. The branches are
+ * sorted by their wire bytes, so the same set of holds always marshals the
+ * same way and the server sees no scope change when only the order in which
+ * they were taken differs.
+ */
+function predicateSubscription(
+	entity: string,
+	byKey: ReadonlyMap<string, HeldPredicate>,
+): Subscription {
+	const conds = [ ...byKey ]
+		.sort(([ a ], [ b ]) => (a < b ? -1 : a > b ? 1 : 0))
+		.map(([ , entry ]) => entry.condition);
+	return create(SubscriptionSchema, {
+		entity,
+		predicate: conds.length === 1
+			? conds[0]
+			: create(ConditionSchema, { kind: { case: 'or', value: { conds } } }),
+	});
+}
+
+/** Checks HoldOptions.timeoutMs; undefined means no timer. */
+function holdTimeout(timeoutMs: number | undefined): number | undefined {
+	if (timeoutMs === undefined) return undefined;
+	if (Number.isNaN(timeoutMs) || timeoutMs < 0) {
+		throw new RangeError(`hold timeoutMs must be 0 or more, got ${timeoutMs}`);
+	}
+	return timeoutMs > MAX_TIMER_MS ? undefined : timeoutMs;
+}
+
+/** Bytes as a string that is equal for equal bytes, to key a map with. */
+function bytesKey(bytes: Uint8Array): string {
+	let out = '';
+	for (const b of bytes) out += b.toString(16).padStart(2, '0');
+	return out;
+}
+
 /** Flattens an include tree into root-to-leaf relation chains (RefPath segments). */
 function includeToPaths(spec: IncludeSpec): string[][] {
 	const paths: string[][] = [];
@@ -938,6 +982,17 @@ export interface SyncClientOptions<E extends readonly DescMessage[] = readonly D
 	 */
 	maxSubscriptionKeys?: number;
 	/**
+	 * Largest number of distinct predicates `hold()` keeps for one entity in
+	 * one workspace. The held predicates of an entity go to the server as one
+	 * subscription whose predicate is an `or` of them, which rides on every
+	 * Pull and Subscribe request and which the server tests against every
+	 * changed row of the entity. `hold()` throws for a predicate that would
+	 * take the entity past this number. Holds of the same predicate count once.
+	 *
+	 * @defaultValue 100
+	 */
+	maxHeldPredicates?: number;
+	/**
 	 * Largest encoded entity value the server accepts in one write: its
 	 * Limits.MaxValueBytes. A collaborative-text edit the server can take only
 	 * as a whole document is re-sent whole when the document fits, and reported
@@ -957,10 +1012,10 @@ export interface SyncClientOptions<E extends readonly DescMessage[] = readonly D
 	 */
 	subscriptions?: SubscriptionSpec[];
 	/**
-	 * How long a row stays in scope after its last hold is released, in
-	 * milliseconds (see WorkspaceClient.hold). A view that closes a row and
-	 * reopens it inside the grace costs no scope change either way. Default
-	 * 30000; 0 drops the row on the next sync cycle.
+	 * How long a row or a predicate stays in scope after its last hold is
+	 * released, in milliseconds (see WorkspaceClient.hold). A view that closes
+	 * a row and opens it again inside the grace costs no scope change either
+	 * way. Default 30000; 0 drops it on the next sync cycle.
 	 */
 	holdGraceMs?: number;
 	/**
@@ -1314,10 +1369,37 @@ interface RestoredField {
 	ids: RestoredIds;
 }
 
-/** One held row: how many holds it has, and the grace timer once it has none. */
+/**
+ * One held row or predicate: how many holds it has, and the grace timer once
+ * it has none.
+ */
 interface HeldRow {
 	count: number;
 	expiry?: ReturnType<typeof setTimeout>;
+}
+
+/** One held predicate, compiled to its wire form. */
+interface HeldPredicate extends HeldRow {
+	condition: Condition;
+}
+
+/**
+ * The held predicates of one entity in one workspace, keyed by the bytes of
+ * their wire form, and the subscription they publish as. `sub` is built on
+ * first use and dropped when the set of predicates changes.
+ */
+interface HeldPredicates {
+	byKey: Map<string, HeldPredicate>;
+	sub?: Subscription;
+}
+
+/** What holdRow and holdPredicate hand to holdHandle. */
+interface HeldEntry {
+	held: HeldRow;
+	/** Whether this hold created the entry, so it waits for the publish that adds it. */
+	added: boolean;
+	/** Removes the entry once its count is 0 and its grace has run out. */
+	drop(): void;
 }
 
 /**
@@ -1326,10 +1408,18 @@ interface HeldRow {
  */
 interface ScopeWaiter {
 	gen?: number;
-	resolve(): void;
+	resolve(reason: HoldReadyReason): void;
+	/** Set for a hold's `ready`, which also resolves when the client is offline. */
+	hold?: boolean;
+	/** The `timeoutMs` timer of a hold's `ready`. */
+	timer?: ReturnType<typeof setTimeout>;
 }
 
 const DEFAULT_HOLD_GRACE_MS = 30_000;
+/** See SyncClientOptions.maxHeldPredicates. */
+const DEFAULT_MAX_HELD_PREDICATES = 100;
+/** The longest delay setTimeout takes; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 /** See UndoPersistOptions.maxScopes. */
 const DEFAULT_SAVED_UNDO_SCOPES = 20;
 /** See UndoPersistOptions.maxAgeMs. */
@@ -1338,17 +1428,41 @@ const DEFAULT_SAVED_UNDO_AGE_MS = 24 * 60 * 60_000;
 const DEFAULT_MAX_FIELD_MASK_PATHS = 64;
 
 /**
- * A hold on one row (see WorkspaceClient.hold). The row stays in scope until
- * every hold on it is released.
+ * Why a hold's `ready` resolved (see HoldHandle.ready):
+ *
+ * - `'synced'`: a sync cycle pulled with the hold in scope. The local rows are
+ *   the server's rows.
+ * - `'offline'`: the client is offline (see WorkspaceClient.hold). The local
+ *   rows are what the store had; the held rows arrive when the client is
+ *   online again.
+ * - `'timeout'`: `timeoutMs` passed first.
+ * - `'released'`: the hold was released first.
+ * - `'closed'`: the client closed or the workspace was removed first.
+ */
+export type HoldReadyReason = 'synced' | 'offline' | 'timeout' | 'released' | 'closed';
+
+/** Options of WorkspaceClient.hold. */
+export interface HoldOptions {
+	/**
+	 * Milliseconds after which `ready` resolves with `'timeout'` if nothing
+	 * resolved it first. The hold stays in effect. Omitted, or a value past
+	 * 2147483647, waits without a limit.
+	 */
+	timeoutMs?: number;
+}
+
+/**
+ * A hold on one row or one predicate (see WorkspaceClient.hold). The rows
+ * stay in scope until every hold on that row or predicate is released.
  */
 export interface HoldHandle {
 	/**
-	 * Resolves once a sync cycle has pulled with the row in scope. From then on
-	 * the row is in the local store if the server holds it and the caller may
-	 * read it; a row the server does not hold stays absent. Resolves early when
-	 * the hold is released or the client closes first, and never rejects.
+	 * Resolves once a sync cycle has pulled with the hold in scope, or earlier
+	 * with the reason it did not wait (see HoldReadyReason). After `'synced'`,
+	 * every held row the server holds and the caller may read is in the local
+	 * store; a row the server does not hold stays absent. Never rejects.
 	 */
-	readonly ready: Promise<void>;
+	readonly ready: Promise<HoldReadyReason>;
 	/** Releases the hold. Idempotent. */
 	release(): void;
 }
@@ -1523,14 +1637,57 @@ export interface WorkspaceClient<E extends readonly DescMessage[] = readonly Des
 	 *
 	 * Reads of the entity report the `predicate` coverage bound while holds are
 	 * the only thing scoping it, except a query that pins the key to held keys
-	 * (see Coverage). Under full sync, or for an entity a declared
-	 * subscription already covers whole, a hold changes nothing.
+	 * or that a held predicate contains (see Coverage). Coverage follows the
+	 * scope at once, before `ready` resolves. Under full sync, or for an entity
+	 * a declared subscription already covers whole, a hold changes nothing.
+	 *
+	 * `ready` resolves with a reason (see HoldReadyReason). It resolves with
+	 * `'offline'` at once, or later while it waits, when the client is offline:
+	 * start() was called, `status().online` is false and `status().lastError`
+	 * is set, that is, the last attempt to reach the server failed. Before
+	 * start(), and after start() until the first sync cycle ends, the client is
+	 * not offline, so `ready` waits for the first cycle. Holds taken before
+	 * start() go out with the first cycle.
 	 *
 	 * Holds are shared by every tab on the account, so a row a peer tab holds
 	 * stays when this tab closes. They are not persisted: a reload starts with
-	 * none. Throws for a server-only entity or a malformed key.
+	 * none. Throws for a server-only entity, an entity this client does not
+	 * hold, a malformed key, and a row that would take the held rows of the
+	 * entity past `maxSubscriptionKeys`.
 	 */
-	hold<D extends DescMessage>(schema: D, key: string): HoldHandle;
+	hold<D extends DescMessage>(schema: D, key: string, opts?: HoldOptions): HoldHandle;
+	/**
+	 * Brings every row that matches `where` into scope on demand, without
+	 * changing the declared subscriptions. The rows sync like the rows of a
+	 * predicate subscription: rows that start to match arrive, rows that stop
+	 * matching drop. Everything else is as for a hold on one row.
+	 *
+	 * Holds of the same predicate share one entry and count: two holds need two
+	 * releases. Predicates are the same when their compiled conditions are the
+	 * same, so `(b) => b.page.id.eq(id)` written in two places shares an
+	 * entry, and `a and b` does not share one with `b and a`. The held
+	 * predicates of an entity go to the server as one subscription that admits
+	 * a row when one of them matches it. A query whose `where` a held predicate
+	 * contains reports complete coverage.
+	 *
+	 * Throws for a server-only entity, an entity this client does not hold, a
+	 * predicate that uses `matches()`, and a predicate that would take the held
+	 * predicates of the entity past `maxHeldPredicates`.
+	 *
+	 * @example
+	 * ```ts
+	 * const hold = client.hold(BlockSchema, (b) => b.page.id.eq(pageId));
+	 * if ((await hold.ready) === 'synced') {
+	 * 	// Every block of the page is local.
+	 * }
+	 * hold.release();
+	 * ```
+	 */
+	hold<D extends DescMessage>(
+		schema: D,
+		where: (w: QueryRef<MessageShape<D>>) => Cond,
+		opts?: HoldOptions,
+	): HoldHandle;
 	undo(): Promise<boolean>;
 	redo(): Promise<boolean>;
 	canUndo(): boolean;
@@ -2046,8 +2203,18 @@ class WorkspaceScope<E extends readonly DescMessage[]> implements WorkspaceClien
 		return this.client.setWorkspaceSubscriptions(this.workspaceId, specs);
 	}
 
-	hold<D extends DescMessage>(schema: D, key: string): HoldHandle {
-		return this.client.holdIn(this.workspaceId, schema, key);
+	hold<D extends DescMessage>(schema: D, key: string, opts?: HoldOptions): HoldHandle;
+	hold<D extends DescMessage>(
+		schema: D,
+		where: (w: QueryRef<MessageShape<D>>) => Cond,
+		opts?: HoldOptions,
+	): HoldHandle;
+	hold<D extends DescMessage>(
+		schema: D,
+		target: string | ((w: QueryRef<MessageShape<D>>) => Cond),
+		opts?: HoldOptions,
+	): HoldHandle {
+		return this.client.holdIn(this.workspaceId, schema, target, opts);
 	}
 
 	undo(): Promise<boolean> {
@@ -2509,6 +2676,10 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	 * row with an `expiry` timer was released and is waiting out holdGraceMs.
 	 */
 	private holds = new Map<string, Map<string, Map<string, HeldRow>>>();
+	/** Predicates held in scope on demand, per workspace and entity (see holdIn). */
+	private heldPredicates = new Map<string, Map<string, HeldPredicates>>();
+	/** The highest scope generation a pull has served, per workspace. */
+	private servedGens = new Map<string, number>();
 	/**
 	 * Hold `ready` promises and setSubscriptions() promises that have not
 	 * resolved yet, per workspace.
@@ -2556,6 +2727,7 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 			);
 		}
 		this.statusTracker.setDefaultWorkspace(this.defaultWorkspaceId);
+		this.statusTracker.onChange(() => this.settleOffline());
 	}
 
 	/** @internal the schemas this client was configured with. */
@@ -2813,8 +2985,22 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	}
 
 	/** Holds one row of the default workspace in scope (see WorkspaceClient.hold). */
-	hold<D extends DescMessage>(schema: D, key: string): HoldHandle {
-		return this.holdIn(this.defaultScope().workspaceId, schema, key);
+	hold<D extends DescMessage>(schema: D, key: string, opts?: HoldOptions): HoldHandle;
+	/**
+	 * Holds every row of the default workspace that matches `where` in scope
+	 * (see WorkspaceClient.hold).
+	 */
+	hold<D extends DescMessage>(
+		schema: D,
+		where: (w: QueryRef<MessageShape<D>>) => Cond,
+		opts?: HoldOptions,
+	): HoldHandle;
+	hold<D extends DescMessage>(
+		schema: D,
+		target: string | ((w: QueryRef<MessageShape<D>>) => Cond),
+		opts?: HoldOptions,
+	): HoldHandle {
+		return this.holdIn(this.defaultScope().workspaceId, schema, target, opts);
 	}
 
 	/** Opens a room in the default workspace (see WorkspaceClient.room). */
@@ -3760,29 +3946,42 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	}
 
 	/**
-	 * A workspace's declared subscriptions plus one key-set subscription per
-	 * entity with held rows: what the coordinator syncs and what coverage
-	 * answers from. Full sync has nothing to add to, and an entity a declared
-	 * subscription covers whole gains nothing from naming rows of it, so both
-	 * return the declared set itself and cost no scope change.
+	 * A workspace's declared subscriptions plus, per entity, one key-set
+	 * subscription for its held rows and one predicate subscription for its
+	 * held predicates: what the coordinator syncs and what coverage answers
+	 * from. Full sync has nothing to add to, and an entity a declared
+	 * subscription covers whole gains nothing from holds, so both return the
+	 * declared set itself and cost no scope change.
 	 */
 	private effectiveScope(workspaceId: string): Subscription[] {
 		const declared = this.scopes.get(workspaceId)?.subscriptions ?? [];
 		const held = this.holds.get(workspaceId);
-		if (declared.length === 0 || held === undefined) return declared;
+		const predicates = this.heldPredicates.get(workspaceId);
+		if (declared.length === 0 || (held === undefined && predicates === undefined)) return declared;
 		let out: Subscription[] | undefined;
-		for (const [ entity, rows ] of held) {
+		for (const [ entity, rows ] of held ?? []) {
 			if (rows.size === 0 || coverageOfEntity(declared, entity).complete) continue;
 			(out ??= [ ...declared ]).push(create(SubscriptionSchema, {
 				entity,
 				keySet: { keys: [ ...rows.keys() ].sort() },
 			}));
 		}
+		for (const [ entity, group ] of predicates ?? []) {
+			if (group.byKey.size === 0 || coverageOfEntity(declared, entity).complete) continue;
+			// Kept between calls: coverage reads the scope on every local read,
+			// and the containment check caches its decode per message.
+			(out ??= [ ...declared ]).push(group.sub ??= predicateSubscription(entity, group.byKey));
+		}
 		return out ?? declared;
 	}
 
 	/** @internal backs WorkspaceClient.hold. */
-	holdIn<D extends DescMessage>(workspaceId: string, schema: D, key: string): HoldHandle {
+	holdIn<D extends DescMessage>(
+		workspaceId: string,
+		schema: D,
+		target: string | ((w: QueryRef<MessageShape<D>>) => Cond),
+		opts?: HoldOptions,
+	): HoldHandle {
 		this.assertOpen();
 		if (!this.scopes.has(workspaceId)) {
 			throw new Error(
@@ -3795,49 +3994,158 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 				`entity "${def.name}" is server-only and never syncs to a client; read it with queryServer()`,
 			);
 		}
-		validateRowKey(def.name, key);
+		const timeoutMs = holdTimeout(opts?.timeoutMs);
+		const entry = typeof target === 'string'
+			? this.holdRow(workspaceId, def.name, target)
+			: this.holdPredicate(workspaceId, schema, def.name, target);
+		return this.holdHandle(workspaceId, entry, timeoutMs);
+	}
 
+	/** Takes one hold on a row; see holdIn. */
+	private holdRow(workspaceId: string, entity: string, key: string): HeldEntry {
+		validateRowKey(entity, key);
 		let byEntity = this.holds.get(workspaceId);
 		if (byEntity === undefined) this.holds.set(workspaceId, byEntity = new Map());
-		let rows = byEntity.get(def.name);
-		if (rows === undefined) byEntity.set(def.name, rows = new Map());
+		let rows = byEntity.get(entity);
+		if (rows === undefined) byEntity.set(entity, rows = new Map());
 		let row = rows.get(key);
 		if (row === undefined && rows.size >= this.maxSubscriptionKeys()) {
 			throw new Error(
-				`holding row "${key}" of "${def.name}" would take its held rows over the limit of `
+				`holding row "${key}" of "${entity}" would take its held rows over the limit of `
 					+ `${this.maxSubscriptionKeys()} (maxSubscriptionKeys); release a hold first`,
 			);
 		}
-		if (row === undefined) {
-			rows.set(key, row = { count: 0 });
-			this.scheduleHoldPublish(workspaceId);
-		} else if (row.expiry !== undefined) {
-			// Re-held inside the grace: the row never left scope, so nothing
-			// has to be published.
-			clearTimeout(row.expiry);
-			row.expiry = undefined;
-		}
-		row.count++;
-
-		const { waiter, settled: ready } = this.waitForScope(workspaceId);
-		const waiters = this.scopeWaiters.get(workspaceId)!;
-
-		const held = row;
-		const drop = (): void => {
-			held.expiry = undefined;
-			if (held.count > 0 || rows.get(key) !== held) return;
-			rows.delete(key);
-			if (rows.size === 0) byEntity.delete(def.name);
-			this.scheduleHoldPublish(workspaceId);
+		const added = row === undefined;
+		if (row === undefined) rows.set(key, row = { count: 0 });
+		const held = this.retain(workspaceId, row, added);
+		const map = rows;
+		const owner = byEntity;
+		return {
+			held,
+			added,
+			drop: () => {
+				held.expiry = undefined;
+				if (held.count > 0 || map.get(key) !== held) return;
+				map.delete(key);
+				if (map.size === 0 && owner.get(entity) === map) owner.delete(entity);
+				this.scheduleHoldPublish(workspaceId);
+			},
 		};
+	}
+
+	/** Takes one hold on a predicate; see holdIn. */
+	private holdPredicate<D extends DescMessage>(
+		workspaceId: string,
+		schema: D,
+		entity: string,
+		where: (w: QueryRef<MessageShape<D>>) => Cond,
+	): HeldEntry {
+		const condition = this.compileHoldPredicate(schema, entity, where);
+		// The wire bytes are the identity: two callbacks that build the same
+		// condition share an entry, whatever closures they are.
+		const key = bytesKey(toBinary(ConditionSchema, condition));
+		let byEntity = this.heldPredicates.get(workspaceId);
+		if (byEntity === undefined) this.heldPredicates.set(workspaceId, byEntity = new Map());
+		let group = byEntity.get(entity);
+		if (group === undefined) byEntity.set(entity, group = { byKey: new Map() });
+		let entry = group.byKey.get(key);
+		const max = Math.max(1, this.opts.maxHeldPredicates ?? DEFAULT_MAX_HELD_PREDICATES);
+		if (entry === undefined && group.byKey.size >= max) {
+			throw new Error(
+				`holding another predicate of "${entity}" would take its held predicates over the limit of `
+					+ `${max} (maxHeldPredicates); release a hold first`,
+			);
+		}
+		const added = entry === undefined;
+		if (entry === undefined) {
+			group.byKey.set(key, entry = { count: 0, condition });
+			group.sub = undefined;
+		}
+		const held = this.retain(workspaceId, entry, added);
+		const owned = group;
+		const owner = byEntity;
+		return {
+			held,
+			added,
+			drop: () => {
+				held.expiry = undefined;
+				if (held.count > 0 || owned.byKey.get(key) !== held) return;
+				owned.byKey.delete(key);
+				owned.sub = undefined;
+				if (owned.byKey.size === 0 && owner.get(entity) === owned) owner.delete(entity);
+				this.scheduleHoldPublish(workspaceId);
+			},
+		};
+	}
+
+	/**
+	 * Counts one more hold on an entry. A new entry changes the scope; one
+	 * re-held inside its grace never left it, so nothing is published.
+	 */
+	private retain<T extends HeldRow>(workspaceId: string, entry: T, added: boolean): T {
+		if (added) this.scheduleHoldPublish(workspaceId);
+		else if (entry.expiry !== undefined) {
+			clearTimeout(entry.expiry);
+			entry.expiry = undefined;
+		}
+		entry.count++;
+		return entry;
+	}
+
+	/**
+	 * Compiles a hold predicate to its wire form, refused on the same terms as
+	 * a subscription predicate (see compileSubscriptions).
+	 */
+	private compileHoldPredicate<D extends DescMessage>(
+		schema: D,
+		entity: string,
+		where: (w: QueryRef<MessageShape<D>>) => Cond,
+	): Condition {
+		const prepared = prepareQuery(schema, compileQuery({ where }));
+		if (hasRel(prepared.where)) {
+			throw new Error(
+				`hold predicate for "${entity}" uses matches(); a hold scopes rows by their own fields `
+					+ '— hold the referenced rows with their own predicate',
+			);
+		}
+		const wire = toWirePaths(schema, prepared).where;
+		if (wire === undefined) throw new Error(`hold predicate for "${entity}" names no condition`);
+		return condToProto(wire);
+	}
+
+	/**
+	 * Builds the handle of one hold. Its `ready` waits for a pull under the
+	 * generation that carries the entry: the next publish when the entry is new
+	 * or a publish is pending, else the current generation, which may have been
+	 * served already.
+	 */
+	private holdHandle(
+		workspaceId: string,
+		entry: HeldEntry,
+		timeoutMs: number | undefined,
+	): HoldHandle {
+		const { held, drop } = entry;
+		const { waiter, settled: ready } = this.waitForScope(workspaceId);
+		waiter.hold = true;
+		if (!entry.added && !this.dirtyHolds.has(workspaceId)) {
+			waiter.gen = this.coordinator?.scopeGeneration(workspaceId) ?? 0;
+		}
+		const served = this.servedGens.get(workspaceId);
+		if (waiter.gen !== undefined && served !== undefined && served >= waiter.gen) {
+			this.settleWaiter(workspaceId, waiter, 'synced');
+		} else if (this.isOffline()) {
+			this.settleWaiter(workspaceId, waiter, 'offline');
+		} else if (timeoutMs !== undefined) {
+			waiter.timer = setTimeout(() => this.settleWaiter(workspaceId, waiter, 'timeout'), timeoutMs);
+		}
+
 		let released = false;
 		return {
 			ready,
 			release: () => {
 				if (released) return;
 				released = true;
-				waiters.delete(waiter);
-				waiter.resolve();
+				this.settleWaiter(workspaceId, waiter, 'released');
 				held.count--;
 				if (held.count > 0) return;
 				const grace = this.opts.holdGraceMs ?? DEFAULT_HOLD_GRACE_MS;
@@ -3845,6 +4153,38 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 				else held.expiry = setTimeout(drop, grace);
 			},
 		};
+	}
+
+	/**
+	 * Whether a hold's `ready` stops waiting for a pull (see
+	 * WorkspaceClient.hold): sync was started and its last attempt to reach the
+	 * server failed. Before start(), and until the first cycle ends, the status
+	 * reads offline without the client being so.
+	 */
+	private isOffline(): boolean {
+		if (this.coordinator === undefined) return false;
+		const status = this.statusTracker.current();
+		return !status.online && status.lastError !== undefined;
+	}
+
+	/** Resolves the `ready` of every waiting hold once the client is offline. */
+	private settleOffline(): void {
+		if (!this.isOffline()) return;
+		for (const [ ws, waiters ] of this.scopeWaiters) {
+			for (const waiter of [ ...waiters ]) {
+				if (waiter.hold) this.settleWaiter(ws, waiter, 'offline');
+			}
+		}
+	}
+
+	/** Resolves one waiter and forgets it. Idempotent. */
+	private settleWaiter(workspaceId: string, waiter: ScopeWaiter, reason: HoldReadyReason): void {
+		this.scopeWaiters.get(workspaceId)?.delete(waiter);
+		if (waiter.timer !== undefined) {
+			clearTimeout(waiter.timer);
+			waiter.timer = undefined;
+		}
+		waiter.resolve(reason);
 	}
 
 	/**
@@ -3880,9 +4220,9 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	private waitForScope(
 		workspaceId: string,
 		gen?: number,
-	): { waiter: ScopeWaiter; settled: Promise<void> } {
-		let resolve!: () => void;
-		const settled = new Promise<void>((r) => {
+	): { waiter: ScopeWaiter; settled: Promise<HoldReadyReason> } {
+		let resolve!: (reason: HoldReadyReason) => void;
+		const settled = new Promise<HoldReadyReason>((r) => {
 			resolve = r;
 		});
 		const waiter: ScopeWaiter = { gen, resolve };
@@ -3901,7 +4241,7 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	private publishScope(workspaceId: string): Promise<void> {
 		const gen = this.coordinator?.setSubscriptions(workspaceId, this.effectiveScope(workspaceId))
 			?? 0;
-		return this.waitForScope(workspaceId, gen).settled;
+		return this.waitForScope(workspaceId, gen).settled.then(() => {});
 	}
 
 	/**
@@ -3909,20 +4249,20 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	 * generation a pull served.
 	 */
 	private settleScopes(workspaceId: string, gen: number): void {
+		if (gen > (this.servedGens.get(workspaceId) ?? -1)) this.servedGens.set(workspaceId, gen);
 		const waiters = this.scopeWaiters.get(workspaceId);
 		if (waiters === undefined) return;
-		for (const waiter of waiters) {
+		for (const waiter of [ ...waiters ]) {
 			if (waiter.gen !== undefined && waiter.gen <= gen) {
-				waiters.delete(waiter);
-				waiter.resolve();
+				this.settleWaiter(workspaceId, waiter, 'synced');
 			}
 		}
 	}
 
 	/**
 	 * Forgets a workspace's holds: timers cleared, scope waiters resolved (nothing
-	 * will sync them now), rows dropped. Nothing is published — the caller is
-	 * removing the workspace or closing the client.
+	 * will sync them now), rows and predicates dropped. Nothing is published —
+	 * the caller is removing the workspace or closing the client.
 	 */
 	private dropHolds(workspaceId: string): void {
 		for (const rows of this.holds.get(workspaceId)?.values() ?? []) {
@@ -3930,8 +4270,17 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 				if (row.expiry !== undefined) clearTimeout(row.expiry);
 			}
 		}
+		for (const group of this.heldPredicates.get(workspaceId)?.values() ?? []) {
+			for (const entry of group.byKey.values()) {
+				if (entry.expiry !== undefined) clearTimeout(entry.expiry);
+			}
+		}
 		this.holds.delete(workspaceId);
-		for (const waiter of this.scopeWaiters.get(workspaceId) ?? []) waiter.resolve();
+		this.heldPredicates.delete(workspaceId);
+		this.servedGens.delete(workspaceId);
+		for (const waiter of [ ...this.scopeWaiters.get(workspaceId) ?? [] ]) {
+			this.settleWaiter(workspaceId, waiter, 'closed');
+		}
 		this.scopeWaiters.delete(workspaceId);
 	}
 
@@ -5432,7 +5781,8 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 		// yet, and frees its key.
 		for (const scope of [ ...this.savedUndoScopes ]) scope.close();
 		await Promise.all(this.undoClaimsClosing.values());
-		for (const ws of [ ...this.holds.keys(), ...this.scopeWaiters.keys() ]) this.dropHolds(ws);
+		const held = [ ...this.holds.keys(), ...this.heldPredicates.keys(), ...this.scopeWaiters.keys() ];
+		for (const ws of new Set(held)) this.dropHolds(ws);
 		await this.coordinator?.stop();
 		await this.presence?.stop();
 		await this.blobMgr?.close();

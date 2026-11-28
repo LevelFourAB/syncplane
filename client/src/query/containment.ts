@@ -117,7 +117,8 @@ export function queryContainmentOf(
 /**
  * Subscription decodes, per subscription message. The declared ones live as
  * long as the scope that holds them; a hold's key set is rebuilt with the
- * scope, and its entry goes with the old message.
+ * scope, and the predicate subscription of held predicates when they change.
+ * An entry goes with the old message.
  */
 const admitsCache = new WeakMap<Subscription, Admits | null>();
 

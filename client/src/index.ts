@@ -26,6 +26,8 @@ export type {
 	DetailOptions,
 	DiscardedMutation,
 	HoldHandle,
+	HoldOptions,
+	HoldReadyReason,
 	HydrationInfo,
 	ListHandle,
 	MirrorTx,

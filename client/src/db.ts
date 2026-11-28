@@ -10,6 +10,7 @@ import { ScalarType } from '@bufbuild/protobuf';
 import type {
 	CasOptions,
 	HoldHandle,
+	HoldOptions,
 	MaskedPatchOptions,
 	PatchOptions,
 	UpdateOptions,
@@ -220,7 +221,12 @@ export interface EntityApi<D extends DescMessage> {
 	 * declared subscriptions. See {@link WorkspaceClient.hold} for what a hold
 	 * does and does not do.
 	 */
-	hold(key: string): HoldHandle;
+	hold(key: string, opts?: HoldOptions): HoldHandle;
+	/**
+	 * Brings every row that matches `where` into scope on demand until the
+	 * handle is released. See {@link WorkspaceClient.hold}.
+	 */
+	hold(where: (w: QueryRef<MessageShape<D>>) => Cond, opts?: HoldOptions): HoldHandle;
 	refs: EntityRefs<D>;
 	mutate: {
 		/**
@@ -360,7 +366,11 @@ interface SchemaApi {
 	/** Absent on facades that cannot host a live handle (transactions). */
 	textHandle?<D extends DescMessage>(schema: D, key: string, field: string): Promise<TextHandle>;
 	/** Absent on facades that cannot change scope (transactions). */
-	hold?<D extends DescMessage>(schema: D, key: string): HoldHandle;
+	hold?<D extends DescMessage>(
+		schema: D,
+		target: string | ((w: QueryRef<MessageShape<D>>) => Cond),
+		opts?: HoldOptions,
+	): HoldHandle;
 	mutate: {
 		put<D extends DescMessage>(
 			schema: D,
@@ -479,9 +489,9 @@ export function buildEntityApis<E extends readonly DescMessage[]>(
 				}
 				return client.textHandle(schema, k, field);
 			},
-			hold: (k) => {
+			hold: (target: string | ((w: QueryRef<Message>) => Cond), opts?: HoldOptions) => {
 				if (!client.hold) throw unavailable(key, 'hold', 'holds');
-				return client.hold(schema, k);
+				return client.hold(schema, target, opts);
 			},
 			get refs(): EntityRefs {
 				return (refsCache ??= buildRefs(schema, client, registry));
