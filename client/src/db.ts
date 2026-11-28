@@ -16,15 +16,17 @@ import type {
 	UpdateRecipe,
 	WorkspaceClient,
 } from './client.js';
-import type { RowSet } from './coverage.js';
+import type { Coverage, RowSet } from './coverage.js';
 import { newId } from './id.js';
 import type { EntityDef, EntityRegistry, PatchInit, TextInit } from './mutations.js';
 import type {
+	Cond,
 	FacetsOf,
 	Group,
 	GroupQuery,
 	GroupRowsQuery,
 	Query,
+	QueryRef,
 	RowGroup,
 	Scalar,
 	TotalOf,
@@ -122,6 +124,12 @@ export interface EntityApi<D extends DescMessage> {
 	 * "every row there is", and only that flag can tell the two apart.
 	 */
 	scan(): Promise<RowSet<MessageShape<D>>>;
+	/**
+	 * {@link SyncClient.coverageOf} for this entity: how much of it the local
+	 * store provably holds, or, with `where`, whether it holds every row that
+	 * predicate can match. Throws in a transaction.
+	 */
+	coverageOf(where?: (w: QueryRef<MessageShape<D>>) => Cond): Coverage;
 	query<const Q extends Query<MessageShape<D>>>(
 		q: Q,
 		opts?: { include?: Include },
@@ -264,6 +272,11 @@ interface SchemaApi {
 	get<D extends DescMessage>(schema: D, key: string): Promise<MessageShape<D> | undefined>;
 	getRow<D extends DescMessage>(schema: D, key: string): Promise<Row<MessageShape<D>> | undefined>;
 	scan<D extends DescMessage>(schema: D): Promise<RowSet<MessageShape<D>>>;
+	/** Absent on facades whose reads have no subscriptions behind them (transactions). */
+	coverageOf?<D extends DescMessage>(
+		schema: D,
+		where?: (w: QueryRef<MessageShape<D>>) => Cond,
+	): Coverage;
 	query<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
@@ -416,6 +429,10 @@ export function buildEntityApis<E extends readonly DescMessage[]>(
 			get: (k) => client.get(schema, k),
 			getRow: (k) => client.getRow(schema, k),
 			scan: () => client.scan(schema),
+			coverageOf: (where) => {
+				if (!client.coverageOf) throw unavailable(key, 'coverageOf', 'coverage reports');
+				return client.coverageOf(schema, where);
+			},
 			query: (q, opts) => client.query(schema, q, opts),
 			queryServer: (q) => {
 				if (!client.queryServer) {

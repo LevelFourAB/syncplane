@@ -125,13 +125,27 @@ if (!rows.coverage.complete) {
 
 The `relation` bound represents cross-entity queries. When a query predicate crosses a reference with `matches()`, the query resolves against target rows in the local store. If a holder references a target that was never synced, the query treats it as a non-match. For details on clearing this bound, see [relational queries](relational-queries.md).
 
-`coverage.complete` is `true` only when the local store provably holds every row of the entity.
+`coverage.complete` is `true` only when the local store provably holds every row of the entity, or every row the query can match (see [Coverage of a query](#coverage-of-a-query)).
 
 Coverage resolves against the declared scope of the current tab rather than the union synced across peer tabs. Because the union is always a superset, scope coverage can claim less completeness than what is locally present. This prevents coverage from fluctuating as peer tabs open and close.
 
 `RowSet<T>` extends standard arrays. Methods such as `.map()`, `.length`, spreads, and destructuring behave normally. The `coverage` property is non-enumerable, so it does not appear in `Object.keys()` or `JSON.stringify()`. The `queryServer` function also returns coverage. Server queries inspect the entire entity, so results are complete unless a query-level `limit` truncates the page.
 
 The `total` property on a paged result reflects these same bounds. The count includes only the rows visible to the local read. Under a window or predicate scope, `total` reports what the local device holds rather than the workspace total. Coverage metadata clarifies whether that count represents a partial or complete entity.
+
+### Coverage of a query
+
+Entity coverage answers "does this device hold every row of the entity?". Under a predicate or key-set subscription the answer is always no, but an app seldom asks for every row. A view of one page asks for the blocks of that page, and a subscription to that page holds all of them. If coverage stayed at the entity level, the app would have to track by hand which pages are in scope.
+
+So a query with a `where` gets its own answer: the client compares the query predicate with the subscription predicates of the entity. When every row the query can match is a row some subscription syncs, the scope cannot hide a match, and the `predicate` and `window` bounds do not apply. The comparison works on the predicates only and reads no rows, which is also what lets `coverageOf` answer before any query runs.
+
+The comparison is a proof, not a guess, and it is conservative on purpose. A wrong "not complete" costs the app a server query it did not need. A wrong "complete" tells the app that rows do not exist when they were never synced, and nothing would show the error. So the check accepts only the conditions whose implication it can prove with the same equality and ordering the local evaluator and the server use: equality and membership, ranges, string prefixes and substrings, list membership and presence. Everything else, such as `not`, `any()`, `matches()` and text search, proves nothing. A condition of that kind in the query only makes the query narrower, so the check ignores it there.
+
+The subscriptions of an entity are a union, so a query need not fit in one of them. The check splits a query `in`, `hasAny` or `or` into cases and proves each case on its own: `page.id in [p1, p2]` is in scope when `p1` and `p2` each have a subscription. Key-set subscriptions take part in the same union. Holds reach coverage as key-set subscriptions, so a query for held keys is complete too, and any other scope that enters the subscription set as a predicate or key-set subscription takes part with no change to the check.
+
+A windowed subscription never makes a query complete. A window holds the first rows of its predicate by rank, so a row can match the predicate and still not sync. No comparison of predicates can show that a given row is inside the cap.
+
+The `hydrating` and `relation` bounds stay. A query in scope is still partial while its rows download for the first time, and a `matches()` condition still depends on target rows that the base scope does not bring along.
 
 ### Hydrating: the bound that clears itself
 

@@ -3,6 +3,7 @@ import { type DescMessage, fromBinary, type MessageShape } from '@bufbuild/proto
 import {
 	COMPLETE,
 	type Coverage,
+	type CoverageQuery,
 	type PageInfo,
 	type RelCoverageRef,
 	type RowSet,
@@ -16,6 +17,7 @@ import type { Mutex } from './mutex.js';
 import type { CompiledIndex } from './optimistic/index-maintain.js';
 import { sortOrderedFields } from './ordering.js';
 import type { Cond, PageWindow } from './query/ast.js';
+import { queryContainmentOf } from './query/containment.js';
 import { OrderCursors, pageWindowOf } from './query/cursor.js';
 import {
 	type IndexedRow,
@@ -458,6 +460,13 @@ interface Watcher {
 	emittedAt: number;
 	/** Set when the query crosses references (`matches`); see RelWatchState. */
 	rel?: RelWatchState;
+	/**
+	 * The predicate in the form the coverage rule checks against the
+	 * subscriptions; undefined for a watcher without one. Built once at
+	 * registration: the predicate is fixed, and the subscriptions it is checked
+	 * against are read again on every emit.
+	 */
+	coverageQuery?: CoverageQuery;
 }
 
 /**
@@ -629,6 +638,7 @@ export interface WatcherHubOptions {
 		entity: string,
 		scope?: WorkspaceScope,
 		rels?: readonly RelCoverageRef[],
+		query?: CoverageQuery,
 	) => Coverage;
 	/**
 	 * An entity's compiled secondary indexes, so a query watcher's first read
@@ -773,6 +783,7 @@ export class WatcherHub {
 			dirtyFrom: 0,
 			emittedAt: 0,
 			rel,
+			coverageQuery: queryContainmentOf(schema, def.keyFields, query?.where, named?.predicates),
 		};
 		this.watchers.add(watcher);
 		// Read the initial result asynchronously (also seeds the emit memo).
@@ -1673,8 +1684,12 @@ export class WatcherHub {
 		// Claimed before the callback (and before any hydrate), so a dispatch that
 		// starts while this one is still hydrating knows it is the newer of the two.
 		watcher.emittedAt = at;
-		const coverage = this.opts.coverageOf?.(watcher.entity, readScope(watcher), watcher.rel?.coverage)
-			?? COMPLETE;
+		const coverage = this.opts.coverageOf?.(
+			watcher.entity,
+			readScope(watcher),
+			watcher.rel?.coverage,
+			watcher.coverageQuery,
+		) ?? COMPLETE;
 		const memoized = !force
 			&& watcher.lastWindow !== undefined
 			&& watcher.lastCoverage !== undefined

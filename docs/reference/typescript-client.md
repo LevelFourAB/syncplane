@@ -171,6 +171,7 @@ await client.getRow(Todo, key): Promise<Row<MessageShape<D>> | undefined>
 await client.scan(Todo):        Promise<RowSet<MessageShape<D>>>
 await client.query(Todo, q, { include? }): Promise<RowSet<MessageShape<D>>>
 await client.queryServer(Todo, q):         Promise<RowSet<MessageShape<D>>>  // server push-down; NOT merged with overlay
+client.coverageOf(Todo, where?):           Coverage                          // no read; see Coverage
 
 // Entity facade (identical semantics)
 await client.db.todo.get(key)
@@ -178,6 +179,7 @@ await client.db.todo.getRow(key)
 await client.db.todo.scan()
 await client.db.todo.query(q, { include? })
 await client.db.todo.queryServer(q)
+client.db.todo.coverageOf(where?)
 
 // Cross-workspace
 await client.scanAll(Todo):                              Promise<RowSet<MessageShape<D>>>
@@ -1289,7 +1291,7 @@ An empty array names no rows, which differs from omitting `keys` (the whole enti
 
 Changing the set delta-resyncs the difference: rows entering the set arrive, rows leaving it are deleted from local storage.
 The server reads only the rows named on either side of the change.
-Local reads of the entity report the `predicate` coverage bound.
+Local reads of the entity report the `predicate` coverage bound, except a query that pins the key to keys in the set (see [Coverage of a query](#coverage-of-a-query)).
 
 Validation rules:
 
@@ -1356,7 +1358,7 @@ Rules:
 
 - Under full sync a hold changes nothing.
 - For an entity a declared subscription covers whole, a hold adds nothing.
-- Local reads of an entity scoped only by holds report the `predicate` coverage bound.
+- Local reads of an entity scoped only by holds report the `predicate` coverage bound, except a query that pins the key to held keys (see [Coverage of a query](#coverage-of-a-query)).
 - Supplying an empty key, or one with a control character, throws an error.
 - Naming a `server_only` entity throws an error.
 - `hold` is not available inside a transaction.
@@ -1388,6 +1390,65 @@ Coverage bounds:
 - `window`: The entity is constrained by a window `limit`.
 - `hydrating`: The initial snapshot for the entity is currently downloading.
 - `relation`: A reference traversal (`matches()`) encountered targets that may not be present locally.
+
+`scan`, `watch` and a query without `where` report the coverage of the entity.
+A query with `where` reports the coverage of that query, as the next section describes.
+
+### Coverage of a query
+
+A local query with `where` (`query`, `queryAll`, `watchQuery`, `watchQueryAll`, the `client.db` facade and the React hooks) is checked against the predicate and key-set subscriptions of its entity, in each workspace it reads.
+Holds count as key-set subscriptions.
+When every row the `where` can match is a row one of these subscriptions syncs, the `predicate` and `window` bounds do not apply to the query.
+`hydrating` and `relation` still apply.
+A cross-workspace query is complete only when it is complete in each workspace.
+
+```ts
+client.setSubscriptions([
+	subscription(Block, (b) => b.page.id.eq('p1')),
+	subscription(Block, (b) => b.page.id.eq('p2')),
+]);
+
+(await client.db.block.query({ where: (b) => b.page.id.eq('p1') })).coverage; // complete
+(await client.db.block.query({
+	where: (b) => and(b.page.id.in([ 'p1', 'p2' ]), b.done.eq(false)),
+})).coverage; // complete
+(await client.db.block.query({ where: (b) => b.page.id.eq('p3') })).coverage; // ['predicate']
+```
+
+`coverageOf(schema, where?)` returns the same report without a read.
+It is on `SyncClient` (default workspace), on `client.ws(id)`, and on the `client.db` facade (`client.db.block.coverageOf(where?)`).
+Without `where` it returns the coverage of the entity.
+It throws for an entity the client does not hold, for a `where` that a query refuses, and inside a transaction.
+The report is for the moment of the call; a watch delivers changes to it.
+
+The check proves containment when each condition of a subscription predicate follows from one condition of the query:
+
+| Subscription condition    | Follows from a query condition                                        |
+| ------------------------- | --------------------------------------------------------------------- |
+| `eq(x)`                   | `eq(x)`, or `in` of values that all equal `x`                         |
+| `in(S)`                   | `eq(x)` or `in(T)` with every value in `S`                            |
+| `gt`, `gte`, `lt`, `lte`  | the same or a narrower range on the same side, or `eq`/`in` inside it |
+| `neq(x)`                  | `neq(x)`, or `eq`/`in` of other values                                |
+| `startsWith`, `endsWith`  | the same operator with a longer operand, or `eq` of a matching value  |
+| `contains(s)`             | `contains`, `startsWith` or `endsWith` of a value that contains `s`   |
+| `has`, `hasAny`, `hasAll` | the same or a narrower membership condition                           |
+| `isSet()`                 | any other condition in this table on the field, except `isNotSet()`   |
+| `isNotSet()`              | `isNotSet()`                                                          |
+
+- Conditions apply to the same field. A reference field compares by its key field (`page.id`), as in a query.
+- Values compare as the local evaluator compares them: a number and a bigint of the same value are equal, and a value of another type matches nothing.
+- An `and` in a subscription predicate needs each part. An `or` needs one branch.
+- A query `in`, `hasAny` or `or` is split into cases, and each case can be in a different subscription. `page.id.in([ 'p1', 'p2' ])` is contained by the two subscriptions `page.id.eq('p1')` and `page.id.eq('p2')`.
+- A key-set subscription or a hold contains a query that sets every key field with `eq` or `in` to keys in the set.
+- Other query conditions only narrow the query, so they do not prevent containment.
+
+The check is conservative. A query it cannot prove contained keeps the bounds of the entity. It never proves containment through:
+
+- a windowed subscription, because its row cap can drop any row its predicate matches
+- `not`, `any()`, `matches()` or `match()` in a subscription predicate, except through an `or` branch without them
+- a path through a map fan-out (`*`)
+- `NaN`, or a string with an unpaired surrogate
+- a query that splits into more than 10,000 cases
 
 ### RowSet reference
 

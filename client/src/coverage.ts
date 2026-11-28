@@ -1,4 +1,8 @@
+import type { DescField } from '@bufbuild/protobuf';
+
 import type { Subscription } from './gen/syncplane/v1/patch_pb.js';
+import type { Cond } from './query/ast.js';
+import { subscriptionsCover } from './query/containment.js';
 import type { QueryCursor } from './query/cursor.js';
 import type { FacetTable } from './query/types.js';
 import type { Row, WorkspaceScope } from './read.js';
@@ -11,7 +15,9 @@ import type { Row, WorkspaceScope } from './read.js';
  *   an empty array, which is indistinguishable from "there are no matching
  *   rows" unless you look here.
  * - `predicate` — only rows matching a subscription predicate, or named by a
- *   subscription's key set, synced.
+ *   subscription's key set, synced, and the query may ask for others. A query
+ *   whose `where` provably asks only for synced rows does not get this bound;
+ *   see Coverage for the rule.
  * - `window` — the synced set is capped by rank (see `limit`), so rows exist
  *   that no local query can reach no matter how it is written. In particular a
  *   client holding the top N by one order cannot answer a query ordered by
@@ -53,9 +59,34 @@ export interface RelCoverageRef {
 	crossWorkspace?: boolean;
 }
 
-/** What the local store provably holds for one entity. */
+/**
+ * What the local store provably holds for one entity, or for one query of it.
+ *
+ * A read without a predicate (`scan`, `watch`, a query with no `where`) gets
+ * the entity's coverage. A query with a `where` is also checked against the
+ * predicate and key-set subscriptions of its entity in each workspace it
+ * reads: when every row the `where` can match is a row one of them syncs, the
+ * `predicate` and `window` bounds do not apply to that query. `hydrating` and
+ * `relation` still do.
+ *
+ * The check is conservative: a query it cannot prove contained keeps the
+ * entity's bounds. It proves containment when each condition of a
+ * subscription predicate follows from one condition of the query (`eq`, `in`,
+ * ranges, string tests, list membership and presence), comparing values as
+ * the local evaluator does. A query `in`, `hasAny` or `or` is split into
+ * cases, each of which may sit in a different subscription, so
+ * `page.id in [a, b]` is contained by the subscriptions `page.id eq a` and
+ * `page.id eq b`. A key-set subscription, and a row held with `hold()`,
+ * contains a query that pins every key field to keys in the set. `not`,
+ * `any()`, `matches()`, text search and windowed subscriptions never prove
+ * containment. docs/reference/typescript-client.md ("Coverage of a query")
+ * lists the rules in full.
+ */
 export interface Coverage {
-	/** true when the local store provably holds every row of this entity. */
+	/**
+	 * true when the local store provably holds every row of this entity, or
+	 * every row this query can match.
+	 */
 	complete: boolean;
 	/** Why not, empty when complete. */
 	bounds: CoverageBound[];
@@ -262,6 +293,20 @@ function hydrating(base: Coverage): Coverage {
 export type HydrationSource = (workspaceId: string) => ReadonlySet<string> | undefined;
 
 /**
+ * The predicate of a query, in the form the coverage rule checks against the
+ * subscriptions (see Coverage). Build one with queryContainmentOf.
+ */
+export interface CoverageQuery {
+	/**
+	 * The predicate rows of one workspace are read under, with wire paths
+	 * (proto field names). Undefined for a workspace read without one.
+	 */
+	whereIn(workspaceId: string): Cond | undefined;
+	/** The entity's key fields, in key order. */
+	keyFields: readonly DescField[];
+}
+
+/**
  * Resolves coverage against THIS tab's own declared scope rather than the
  * peer-widened union the coordinator actually syncs.
  *
@@ -289,21 +334,35 @@ export class CoverageResolver {
 	 * `rels` names the references the read crosses (a query using `matches`);
 	 * each is checked per workspace and an uncovered one adds the `'relation'`
 	 * bound. Omit for a row-local read.
+	 *
+	 * `query` is the read's predicate. When the subscriptions of a workspace
+	 * provably sync every row it matches, the scope bounds of that workspace
+	 * do not apply (see Coverage). Omit for an entity-level read.
 	 */
-	coverageOf(entity: string, scope?: WorkspaceScope, rels?: readonly RelCoverageRef[]): Coverage {
+	coverageOf(
+		entity: string,
+		scope?: WorkspaceScope,
+		rels?: readonly RelCoverageRef[],
+		query?: CoverageQuery,
+	): Coverage {
 		const scopes = this.scopes();
 		if (typeof scope === 'object') {
-			return mergeCoverage([ ...new Set(scope) ].map((ws) => this.coverageOf(entity, ws, rels)));
+			return mergeCoverage(
+				[ ...new Set(scope) ].map((ws) => this.coverageOf(entity, ws, rels, query)),
+			);
 		}
 		const workspaceId = scope;
 		if (workspaceId !== undefined) {
 			const subs = scopes.get(workspaceId);
-			const base = subs === undefined ? COMPLETE : coverageOfEntity(subs, entity);
+			let base = subs === undefined ? COMPLETE : coverageOfEntity(subs, entity);
+			if (!base.complete && query !== undefined && queryContained(subs!, entity, workspaceId, query)) {
+				base = COMPLETE;
+			}
 			const hydrated = this.hydration?.(workspaceId)?.has(entity) ? hydrating(base) : base;
 			return this.withRelations(hydrated, entity, workspaceId, rels);
 		}
 		return mergeCoverage(
-			[ ...scopes.keys() ].map((ws) => this.coverageOf(entity, ws, rels)),
+			[ ...scopes.keys() ].map((ws) => this.coverageOf(entity, ws, rels, query)),
 		);
 	}
 
@@ -363,6 +422,23 @@ export class CoverageResolver {
 		if (subs === undefined) return true;
 		return coverageOfEntity(subs, target).complete;
 	}
+}
+
+/**
+ * Whether one workspace's subscriptions of `entity` sync every row the query
+ * matches there. An entity no subscription names holds nothing, so it stays
+ * `unsubscribed` whatever the query asks.
+ */
+function queryContained(
+	subs: readonly Subscription[],
+	entity: string,
+	workspaceId: string,
+	query: CoverageQuery,
+): boolean {
+	const where = query.whereIn(workspaceId);
+	if (where === undefined) return false;
+	const own = subs.filter((s) => s.entity === entity);
+	return own.length > 0 && subscriptionsCover(where, own, query.keyFields);
 }
 
 /**

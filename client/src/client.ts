@@ -206,6 +206,7 @@ import {
 } from './optimistic/undojournal.js';
 import { deleteSavedUndo, readSavedUndo } from './optimistic/undosaved.js';
 import { generateKeyBetween, newElementId, orderFieldOf, sortOrderedFields } from './ordering.js';
+import { queryContainmentOf } from './query/containment.js';
 import {
 	cursorFromBytes,
 	cursorToBytes,
@@ -525,7 +526,8 @@ export interface SubscriptionSpec<D extends DescMessage = DescMessage> {
 	 * delta-resyncs the difference: rows entering it arrive, rows leaving it
 	 * drop. Capped by the server's MaxSubscriptionKeys (see
 	 * SyncClientOptions.maxSubscriptionKeys). Local reads of the entity report
-	 * the `predicate` coverage bound.
+	 * the `predicate` coverage bound, except a query that pins the key to keys
+	 * in the set (see Coverage).
 	 */
 	keys?: readonly string[];
 }
@@ -1423,6 +1425,11 @@ export interface WorkspaceClient<E extends readonly DescMessage[] = readonly Des
 		opts?: DetailOptions,
 	): Promise<CanAnswer>;
 	scan<D extends DescMessage>(schema: D): Promise<RowSet<MessageShape<D>>>;
+	/** {@link SyncClient.coverageOf}, in this workspace. */
+	coverageOf<D extends DescMessage>(
+		schema: D,
+		where?: (w: QueryRef<MessageShape<D>>) => Cond,
+	): Coverage;
 	query<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
 		schema: D,
 		q: Q,
@@ -1515,7 +1522,8 @@ export interface WorkspaceClient<E extends readonly DescMessage[] = readonly Des
 	 * text handle on it.
 	 *
 	 * Reads of the entity report the `predicate` coverage bound while holds are
-	 * the only thing scoping it. Under full sync, or for an entity a declared
+	 * the only thing scoping it, except a query that pins the key to held keys
+	 * (see Coverage). Under full sync, or for an entity a declared
 	 * subscription already covers whole, a hold changes nothing.
 	 *
 	 * Holds are shared by every tab on the account, so a row a peer tab holds
@@ -1843,6 +1851,13 @@ class WorkspaceScope<E extends readonly DescMessage[]> implements WorkspaceClien
 
 	scan<D extends DescMessage>(schema: D): Promise<RowSet<MessageShape<D>>> {
 		return this.client.scanIn(this.workspaceId, schema);
+	}
+
+	coverageOf<D extends DescMessage>(
+		schema: D,
+		where?: (w: QueryRef<MessageShape<D>>) => Cond,
+	): Coverage {
+		return this.client.coverageIn(this.workspaceId, schema, where);
 	}
 
 	query<D extends DescMessage, const Q extends Query<MessageShape<D>>>(
@@ -3289,7 +3304,8 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 		this.hubPromise ??= (async () => {
 			const hub = new WatcherHub(await this.kv(), this.entityRegistry, this.kvMutex, {
 				debugVerifyTouches: this.opts.debugVerifyTouches,
-				coverageOf: (entity, scope, rels) => this.coverage.coverageOf(entity, scope, rels),
+				coverageOf: (entity, scope, rels, query) =>
+					this.coverage.coverageOf(entity, scope, rels, query),
 				indexes: (entity) => this.indexes.for(entity),
 				onRead: (event) => this.emit(event),
 			});
@@ -5818,6 +5834,51 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 	}
 
 	/**
+	 * Reports how much of an entity the local store provably holds in the
+	 * default workspace, or, with `where`, whether it holds every row that
+	 * predicate can match. It is the `coverage` a `query` with the same `where`
+	 * would carry, without reading any rows.
+	 *
+	 * The answer is for the moment of the call: it moves when the
+	 * subscriptions or holds change and while the entity hydrates. Read it
+	 * again, or read `coverage` off a watch, to follow it. Throws for an entity
+	 * this client does not hold, and for a `where` a query would refuse.
+	 *
+	 * @example
+	 * ```ts
+	 * // Does this device hold every block of the page, or must it ask the server?
+	 * const { complete } = client.coverageOf(BlockSchema, (b) => b.page.id.eq(pageId));
+	 * const blocks = complete
+	 * 	? await client.query(BlockSchema, { where: (b) => b.page.id.eq(pageId) })
+	 * 	: await client.queryServer(BlockSchema, { where: (b) => b.page.id.eq(pageId) });
+	 * ```
+	 */
+	coverageOf<D extends DescMessage>(
+		schema: D,
+		where?: (w: QueryRef<MessageShape<D>>) => Cond,
+	): Coverage {
+		return this.coverageIn(this.defaultScope().workspaceId, schema, where);
+	}
+
+	/** @internal backs coverageOf() and WorkspaceClient.coverageOf. */
+	coverageIn<D extends DescMessage>(
+		workspaceId: string,
+		schema: D,
+		where?: (w: QueryRef<MessageShape<D>>) => Cond,
+	): Coverage {
+		this.assertOpen();
+		const def = this.entityRegistry.bySchema(schema);
+		if (where === undefined) return this.coverage.coverageOf(def.name, workspaceId);
+		const compiled = prepareQuery(schema, compileQuery<MessageShape<D>>({ where }));
+		return this.coverage.coverageOf(
+			def.name,
+			workspaceId,
+			relCoverageRefs(this.entityRegistry, collectRels(schema, compiled.where)),
+			queryContainmentOf(schema, def.keyFields, compiled.where),
+		);
+	}
+
+	/**
 	 * Scans an entity across EVERY workspace this store holds, in
 	 * (workspace, key) order. One prefix scan — the entity-first key layout puts
 	 * all workspaces' rows of an entity together — so a unified view costs the
@@ -6056,12 +6117,14 @@ export class SyncClient<const E extends readonly DescMessage[] = readonly DescMe
 			}, report),
 		);
 		// Coverage is the BASE entity's — a query answers from what synced, and
-		// hydration only decorates the rows it found — plus the relation rule
-		// for each reference the predicate crossed.
+		// hydration only decorates the rows it found — narrowed to what the
+		// predicate asks for, plus the relation rule for each reference the
+		// predicate crossed.
 		const coverage = this.coverage.coverageOf(
 			def.name,
 			scanned,
 			relCoverageRefs(this.entityRegistry, relNodes),
+			queryContainmentOf(schema, def.keyFields, compiled.where, named?.predicates),
 		);
 		const info = pageInfoOf(cursors, def.name, page);
 		if (!opts?.include) {
