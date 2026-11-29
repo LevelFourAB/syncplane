@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.11.0](https://github.com/LevelFourAB/syncplane/compare/v0.10.0...v0.11.0) (2026-11-29)
+
+
+### Features
+
+* **client:** Add query source, cancellation and full reads ([49eb0e0](https://github.com/LevelFourAB/syncplane/commit/49eb0e0c425d16b625386fc973f0091b647ca8ad))
+* **client:** Hold rows by predicate; ready resolves offline ([5a09c10](https://github.com/LevelFourAB/syncplane/commit/5a09c1034eb08433b1f81179e175fb050074724c))
+* **client:** Report changed row keys to entity listeners ([e63c735](https://github.com/LevelFourAB/syncplane/commit/e63c735fb8ee9003995b5b68fb667b44407c35b3))
+* **client:** Report complete coverage for queries in scope ([e729bc8](https://github.com/LevelFourAB/syncplane/commit/e729bc8dc2f6d79542dd6d9ff9a0327c95c05400))
+* **engine:** Let apps pause and resume a linked workspace ([8c78651](https://github.com/LevelFourAB/syncplane/commit/8c786517517aac499bebb2d69948cc12bd465ebd))
+* **engine:** Let apps wait for a linked scope to arrive ([0767b95](https://github.com/LevelFourAB/syncplane/commit/0767b9571ba5856d815d5b58a59536cb2b5bc061))
+
+
+### Bug Fixes
+
+* **engine:** Count writes held by a schema block as pending ([69a369f](https://github.com/LevelFourAB/syncplane/commit/69a369ff51eacefce1cadf69bf782dad380ef261))
+
 ## [0.10.0](https://github.com/LevelFourAB/syncplane/compare/v0.9.0...v0.10.0) (2026-11-20)
 
 
